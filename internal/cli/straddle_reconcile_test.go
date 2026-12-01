@@ -23,6 +23,8 @@ import (
 // command resolves in the test environment.
 func seedReconcileStore(t *testing.T, dbPath string, payments, events []json.RawMessage) {
 	t.Helper()
+	isolateAPIConfig(t)
+	t.Setenv("HOME", t.TempDir())
 	db, err := store.Open(dbPath, testStoreScope(t))
 	if err != nil {
 		t.Fatalf("open seed store: %v", err)
@@ -46,8 +48,6 @@ func seedReconcileStore(t *testing.T, dbPath string, payments, events []json.Raw
 // The environment is isolated so no real config or credentials are read.
 func runReconcileCmd(t *testing.T, dbPath string, args ...string) (string, string, error) {
 	t.Helper()
-	isolateAPIConfig(t)
-	t.Setenv("HOME", t.TempDir())
 	cmd := RootCmd()
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
