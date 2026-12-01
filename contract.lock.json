@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "contract_version": "1.0.4",
-  "registry_ref": "@straddle/straddle-api@1.0.4",
-  "published_sha256": "fd41c2a50f8bf45bb402297b1b0ac633671707b348222eba6c37759ec2e77130"
+  "contract_version": "1.0.6",
+  "registry_ref": "@straddle/straddle-api@1.0.6",
+  "published_sha256": "a6f27157d8b1e1cfece035541b6e460d6608cc1567ae8a975964bf4fe2efe0e9"
 }

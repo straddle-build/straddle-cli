@@ -7,25 +7,25 @@ Examples:
   straddle accounts capability-requests create 550e8400-e29b-41d4-a716-446655440000
 
 Flags:
-      --businesses-enable              Enable
-      --charges-daily-amount float     The maximum dollar amount of charges in a calendar day.
-      --charges-enable charges         Determines whether charges are enabled for the account.
-      --charges-max-amount float       The maximum amount of a single charge.
-      --charges-monthly-amount float   The maximum dollar amount of charges in a calendar month.
-      --charges-monthly-count int      The maximum number of charges in a calendar month.
-      --correlation-id string          Optional client-generated identifier for tracing a series of related requests.
-  -h, --help                           help for create
-      --idempotency-key string         Optional client-generated key for an idempotent request.
-      --individuals-enable             Enable
-      --internet-enable                Enable
-      --payouts-daily-amount float     The maximum dollar amount of payouts in a day.
-      --payouts-enable payouts         Determines whether payouts are enabled for the account.
-      --payouts-max-amount float       The maximum amount of a single payout.
-      --payouts-monthly-amount float   The maximum dollar amount of payouts in a month.
-      --payouts-monthly-count int      The maximum number of payouts in a month.
-      --request-id string              Optional client-generated identifier for tracing one request.
-      --signed-agreement-enable        Enable
-      --stdin                          Read request body as JSON from stdin
+      --businesses-enable            Enable
+      --charges-daily-amount int     The maximum dollar amount of charges in a calendar day.
+      --charges-enable charges       Determines whether charges are enabled for the account.
+      --charges-max-amount int       The maximum amount of a single charge.
+      --charges-monthly-amount int   The maximum dollar amount of charges in a calendar month.
+      --charges-monthly-count int    The maximum number of charges in a calendar month.
+      --correlation-id string        Optional client-generated identifier for tracing a series of related requests.
+  -h, --help                         help for create
+      --idempotency-key string       Optional client-generated key for an idempotent request.
+      --individuals-enable           Enable
+      --internet-enable              Enable
+      --payouts-daily-amount int     The maximum dollar amount of payouts in a day.
+      --payouts-enable payouts       Determines whether payouts are enabled for the account.
+      --payouts-max-amount int       The maximum amount of a single payout.
+      --payouts-monthly-amount int   The maximum dollar amount of payouts in a month.
+      --payouts-monthly-count int    The maximum number of payouts in a month.
+      --request-id string            Optional client-generated identifier for tracing one request.
+      --signed-agreement-enable      Enable
+      --stdin                        Read request body as JSON from stdin
 
 Global Flags:
       --account string          Embedded account id sent as the Straddle-Account-Id header (Embed platform scoping)

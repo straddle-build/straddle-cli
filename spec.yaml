@@ -1,7 +1,7 @@
 openapi: 3.1.1
 info:
   title: Straddle API
-  version: 1.0.4
+  version: 1.0.6
   description: >-
     # Introduction
 
@@ -179,15 +179,16 @@ info:
     -H "Idempotency-Key: unique-client-key-7890" \
 
     -d '{
-      "amount": 100.00,
+      "amount": 10000,
       "currency": "USD"
     }'
 
     ```
 
 
-    Idempotency applies only to authenticated `POST`, `PUT`, `PATCH`, and
-    `DELETE` requests.
+    Unless a field specifies otherwise, monetary amounts in request and response
+    payloads are integers in cents (`10000` represents $100.00 USD). Idempotency
+    applies only to authenticated `POST`, `PUT`, `PATCH`, and `DELETE` requests.
 
 
 
@@ -601,7 +602,9 @@ paths:
       tags:
         - customers
       summary: Create a customer
-      description: Creates a customer and starts identity, fraud, and risk assessments.
+      description: Creates a customer record and starts identity, fraud, and risk
+        assessments. Returns the created customer with its status, profile
+        details, compliance profile, and configuration.
       operationId: createCustomer
       parameters:
         - $ref: "#/components/parameters/StraddleAccountId"
@@ -882,7 +885,8 @@ paths:
       tags:
         - customers
       summary: Get a customer
-      description: Returns a customer by `id`.
+      description: Returns a customer by its unique `id`. Includes the customer's
+        profile, verification status, compliance profile, and metadata.
       operationId: getCustomer
       parameters:
         - name: id
@@ -984,7 +988,8 @@ paths:
       tags:
         - customers
       summary: Update a customer
-      description: Updates an existing customer's profile, status, and metadata.
+      description: Updates an existing customer's profile, status, compliance profile,
+        and metadata. Returns the updated customer record.
       operationId: updateCustomer
       parameters:
         - name: id
@@ -1589,7 +1594,8 @@ paths:
       tags:
         - bridge
       summary: Create a Bridge widget session token
-      description: Creates a session token for the Bridge widget.
+      description: Creates a `bridge_token` for a customer to initialize the Bridge
+        widget. Use this token to connect bank accounts and create paykeys.
       operationId: createBridgeToken
       parameters:
         - $ref: "#/components/parameters/StraddleAccountId"
@@ -1687,7 +1693,9 @@ paths:
         - bridge
       summary: Create a paykey from bank account details
       operationId: createBankAccountPaykey
-      description: Creates a paykey from a routing number, account number, and account type.
+      description: Creates a paykey directly from a customer's `routing_number`,
+        `account_number`, and `account_type`. Returns the new paykey with its
+        status and bank details.
       parameters:
         - $ref: "#/components/parameters/StraddleAccountId"
         - $ref: "#/components/parameters/RequestId"
@@ -1793,7 +1801,8 @@ paths:
         - bridge
       summary: Create a paykey from a Plaid token
       operationId: createPlaidPaykey
-      description: Creates a paykey from a Plaid processor token.
+      description: Creates a paykey from a customer's `plaid_token`. Returns the
+        created paykey with its status, institution name, and bank details.
       parameters:
         - $ref: "#/components/parameters/StraddleAccountId"
         - $ref: "#/components/parameters/RequestId"
@@ -1889,7 +1898,9 @@ paths:
       tags:
         - bridge
       summary: Create a paykey from a Quiltt token
-      description: Creates a paykey from a Quiltt processor token.
+      description: Creates a paykey from a customer's `quiltt_token`. Returns the
+        created paykey with its unmasked `paykey` value, status, and bank
+        details.
       parameters:
         - $ref: "#/components/parameters/StraddleAccountId"
         - $ref: "#/components/parameters/RequestId"
@@ -3067,7 +3078,9 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
       operationId: cancelPaykey
       summary: Cancel a paykey
-      description: Cancels a paykey so it cannot be used for new payments.
+      description: Cancels a paykey by `id` so it cannot be used for new payments.
+        Accepts an optional cancellation `reason` and returns the updated
+        paykey.
   /v1/charges:
     post:
       tags:
@@ -3180,7 +3193,8 @@ paths:
       tags:
         - charges
       summary: Get a charge
-      description: Returns a charge by its unique identifier.
+      description: Returns a charge by its unique `id`. Includes payment amount,
+        status history, customer and paykey details, funding IDs, and trace IDs.
       operationId: getCharge
       parameters:
         - name: id
@@ -3387,7 +3401,9 @@ paths:
       tags:
         - charges
       summary: Get an unmasked charge
-      description: Return a charge with its sensitive fields unmasked.
+      description: Returns a charge by `id` with sensitive fields unmasked, including
+        the full `paykey` value. Includes payment status history, funding IDs,
+        and trace IDs.
       operationId: getUnmaskedCharge
       parameters:
         - name: id
@@ -4237,7 +4253,8 @@ paths:
       tags:
         - payouts
       summary: Get a payout
-      description: Returns a payout by its unique identifier.
+      description: Returns a payout by its unique `id`. Includes payment amount,
+        status history, customer and paykey details, funding IDs, and trace IDs.
       operationId: getPayout
       parameters:
         - name: id
@@ -4444,7 +4461,9 @@ paths:
       tags:
         - payouts
       summary: Get an unmasked payout
-      description: Return a payout with its sensitive fields unmasked.
+      description: Returns a payout by `id` with sensitive fields unmasked, including
+        the full `paykey` value. Includes payment status history, funding IDs,
+        and trace IDs.
       operationId: getUnmaskedPayout
       parameters:
         - name: id
@@ -5081,8 +5100,9 @@ paths:
       tags:
         - fundingEvents
       summary: List funding events
-      description: Returns a paginated list of funding events that match the specified
-        filters.
+      description: Returns a paginated list of funding event summaries matching the
+        specified filters. Supports filtering by direction, event type, status,
+        trace ID, and creation dates.
       operationId: listFundingEvents
       parameters:
         - name: page_number
@@ -5388,7 +5408,9 @@ paths:
       tags:
         - fundingEvents
       summary: List funding event payments
-      description: Returns a paginated list of payments included in the funding event.
+      description: Returns a paginated list of payments included in the specified
+        funding event `id`. Includes each payment's type, status, amounts, and
+        trace IDs.
       operationId: listFundingEventPayments
       parameters:
         - name: id
@@ -5635,7 +5657,9 @@ paths:
       tags:
         - payments
       summary: List payments
-      description: Returns a paged list of charges and payouts that match the filters.
+      description: Returns a paginated list of charges and payouts matching the
+        specified filters. Supports filtering by payment type, status, customer,
+        paykey, amount range, and dates.
       operationId: listPayments
       parameters:
         - name: page_number
@@ -6165,7 +6189,9 @@ paths:
       tags:
         - organizations
       summary: Get an organization
-      description: Returns the organization with the specified ID.
+      description: Returns the organization with the specified `organization_id`.
+        Includes the organization's name, `external_id`, metadata, and
+        timestamps.
       operationId: getOrganization
       parameters:
         - name: organization_id
@@ -6520,7 +6546,9 @@ paths:
       tags:
         - accounts
       summary: Get an account
-      description: Returns the account with the specified ID.
+      description: Returns the account with the specified `account_id`. Includes the
+        account's status, business profile, capabilities, settings, and access
+        level.
       operationId: getAccount
       parameters:
         - name: account_id
@@ -7184,7 +7212,9 @@ paths:
         - representatives
       summary: Get a representative
       operationId: getRepresentative
-      description: Returns the representative with the specified ID.
+      description: Returns the representative with the specified `representative_id`.
+        Includes personal details, verification status, and ownership or control
+        relationship flags.
       parameters:
         - name: representative_id
           in: path
@@ -8632,8 +8662,8 @@ components:
     BankAccountPaykeyResponse:
       summary: Sandbox bank-account paykey created
       description: The synthetic paykey links this example to the payment examples.
-        Response paykeys are masked; copy your usable integration token into
-        charge and payout requests instead of submitting this display value.
+        Create responses return the full paykey value; store it securely and use
+        it in charge and payout requests. Get and list responses mask it.
       value:
         meta:
           api_request_id: 305c66f1-4882-470e-a275-864d91d7534e
@@ -8647,7 +8677,7 @@ components:
           status: active
           created_at: 2026-09-10T15:00:00Z
           updated_at: 2026-09-10T15:00:00Z
-          paykey: pk_test_****_bank_account
+          paykey: pk_test_example_bank_account
           config:
             sandbox_outcome: active
           external_id: example-paykey-001
@@ -8657,8 +8687,9 @@ components:
             account_type: checking
     ChargeRequest:
       summary: Create a charge for 100 USD
-      description: Use your usable sandbox paykey, a unique external_id, a supported
-        payment_date and the actual authorization device IP.
+      description: Use the `paykey` value a paykey create response returns, a unique
+        external_id, a supported payment_date and the actual authorization
+        device IP.
       value:
         paykey: pk_test_example_bank_account
         description: Monthly subscription fee
@@ -8673,9 +8704,9 @@ components:
           balance_check: enabled
     PayoutRequest:
       summary: Create an ordinary payout for 25 USD
-      description: Use your usable sandbox paykey, a unique external_id, a supported
-        payment_date and the actual authorization device IP. This is an
-        independent payout, not a refund or resubmission.
+      description: Use the `paykey` value a paykey create response returns, a unique
+        external_id, a supported payment_date and the actual authorization
+        device IP. This is an independent payout, not a refund or resubmission.
       value:
         paykey: pk_test_example_bank_account
         description: Contributor payment
@@ -9174,20 +9205,20 @@ components:
           type: boolean
           description: Whether to enable or disable charges for the account.
         max_amount:
-          type: number
-          format: double
+          type: integer
+          format: int64
           description: Maximum amount in cents for one charge.
         daily_amount:
-          type: number
-          format: double
+          type: integer
+          format: int64
           description: Daily charge amount limit in cents.
         monthly_count:
           type: integer
           format: int32
           description: Maximum number of charges per calendar month.
         monthly_amount:
-          type: number
-          format: double
+          type: integer
+          format: int64
           description: Monthly charge amount limit in cents.
       additionalProperties: false
     AccountConsentCapabilities:
@@ -10020,20 +10051,20 @@ components:
           type: boolean
           description: Whether to enable or disable payouts for the account.
         max_amount:
-          type: number
-          format: double
+          type: integer
+          format: int64
           description: Maximum amount in cents for one payout.
         daily_amount:
-          type: number
-          format: double
+          type: integer
+          format: int64
           description: Daily payout amount limit in cents.
         monthly_count:
           type: integer
           format: int32
           description: Maximum number of payouts per calendar month.
         monthly_amount:
-          type: number
-          format: double
+          type: integer
+          format: int64
           description: Monthly payout amount limit in cents.
       additionalProperties: false
     RepresentativeRelationship:
@@ -11697,7 +11728,9 @@ components:
           format: date-time
         paykey:
           type: string
-          description: Masked paykey value.
+          description: Paykey value. Paykey create responses return the full value for
+            creating payments. Store it securely. Other responses return it
+            masked.
         bank_data:
           $ref: "#/components/schemas/PaykeyBankDetails"
         metadata:
@@ -14846,7 +14879,9 @@ components:
           type:
             - number
             - "null"
-          description: Most recently retrieved account balance in dollars.
+          description: Most recently retrieved account balance in dollars. Unlike REST
+            paykey responses, which report `account_balance` in cents, this
+            webhook field uses dollars.
           format: double
         updated_at:
           type:
