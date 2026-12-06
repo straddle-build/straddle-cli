@@ -114,9 +114,16 @@ func Load(configPath string) (*Config, error) {
 	if cfg.TemplateVars == nil {
 		cfg.TemplateVars = map[string]string{}
 	}
+	// STRADDLE_ENVIRONMENT overrides the file value only when set, matching
+	// the env>config convention every other override in this file follows.
+	// When it is unset, the value loaded from [template_vars] in config.toml
+	// is preserved — defaulting to "sandbox" only when neither the file nor
+	// the env var provided one, so first-run behavior is unchanged and a
+	// user's configured environment survives a save that runs without the
+	// env var exported (auth set-token / auth logout).
 	if v := strings.TrimSpace(os.Getenv("STRADDLE_ENVIRONMENT")); v != "" {
 		cfg.TemplateVars["environment"] = normalizeEndpointTemplateValue(v)
-	} else {
+	} else if _, ok := cfg.TemplateVars["environment"]; !ok {
 		cfg.TemplateVars["environment"] = "sandbox"
 	}
 	return cfg, nil
