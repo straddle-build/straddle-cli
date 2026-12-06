@@ -128,7 +128,7 @@ func TestWorkflowArchiveStdoutCleanBareHuman(t *testing.T) {
 	if !strings.HasPrefix(stdout, "Archived ") || !strings.Contains(stdout, "across") {
 		t.Errorf("stdout missing human summary line; stdout:\n%s", stdout)
 	}
-	if !strings.Contains(stdout, "24 items") || !strings.Contains(stdout, "8 resources") {
+	if !strings.Contains(stdout, "33 items") || !strings.Contains(stdout, "9 resources") {
 		t.Errorf("stdout missing expected counts; stdout:\n%s", stdout)
 	}
 	if strings.Count(stdout, "\n") != 1 {
@@ -165,11 +165,11 @@ func TestWorkflowArchiveStdoutCleanAgent(t *testing.T) {
 			t.Errorf("summary object missing %q; stdout:\n%s", key, stdout)
 		}
 	}
-	if got := summary["resources_synced"]; got != float64(8) {
-		t.Errorf("resources_synced = %v, want 8", got)
+	if got := summary["resources_synced"]; got != float64(9) {
+		t.Errorf("resources_synced = %v, want 9 (8 flat + capability_requests)", got)
 	}
-	if got := summary["total_items"]; got != float64(24) {
-		t.Errorf("total_items = %v, want 24", got)
+	if got := summary["total_items"]; got != float64(33) {
+		t.Errorf("total_items = %v, want 33 (24 flat + 9 capability_requests across 3 parents)", got)
 	}
 }
 
@@ -189,11 +189,11 @@ func TestWorkflowArchiveStdoutCleanJSONFlag(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &summary); err != nil {
 		t.Fatalf("stdout is not a single JSON object: %v\nstdout:\n%s", err, stdout)
 	}
-	if got := summary["resources_synced"]; got != float64(8) {
-		t.Errorf("resources_synced = %v, want 8", got)
+	if got := summary["resources_synced"]; got != float64(9) {
+		t.Errorf("resources_synced = %v, want 9 (8 flat + capability_requests)", got)
 	}
-	if got := summary["total_items"]; got != float64(24) {
-		t.Errorf("total_items = %v, want 24", got)
+	if got := summary["total_items"]; got != float64(33) {
+		t.Errorf("total_items = %v, want 33 (24 flat + 9 capability_requests across 3 parents)", got)
 	}
 }
 
