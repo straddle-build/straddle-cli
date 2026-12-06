@@ -79,6 +79,13 @@ type rootFlags struct {
 	// non-stdout sink. Flushed to the sink after Execute returns.
 	deliverBuf  *bytes.Buffer
 	deliverSink DeliverSink
+
+	// out is the resolved Cobra output writer (cmd.OutOrStdout()),
+	// captured in PersistentPreRunE so helpers that lack a *cobra.Command
+	// reference (writeNoop, writeAPIErrorEnvelope) can still route through
+	// the same writer --deliver tees. nil falls back to os.Stdout in the
+	// helpers, preserving correctness for unit tests that bypass PreRun.
+	out io.Writer
 }
 
 // RootCmd returns the Cobra command tree without executing it, for tests
@@ -279,6 +286,10 @@ See README.md or the bundled SKILL.md for recipes.`,
 		// without a straddle:endpoint annotation.
 		currentResource = resourceFromEndpoint(cmd.Annotations["straddle:endpoint"])
 		flags.confirmWrite = productionWriteConfirmation(cmd, flags)
+		// Resolve the Cobra output writer so helpers without a *cobra.Command
+		// reference can route output through the same writer --deliver captured
+		// above via cmd.SetOut(io.MultiWriter(os.Stdout, deliverBuf)).
+		flags.out = cmd.OutOrStdout()
 		return nil
 	}
 	rootCmd.AddCommand(newAccountsCmd(flags))
