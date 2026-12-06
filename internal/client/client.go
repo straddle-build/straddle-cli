@@ -308,9 +308,10 @@ func (c *Client) writeCache(path string, params map[string]string, headers map[s
 
 // invalidateCache wholesale-removes the cache directory so the next read
 // after a mutation cannot return a stale snapshot. Selective per-resource
-// invalidation rejected: cache keys are opaque sha256 hashes.
+// invalidation rejected: cache keys are opaque sha256 hashes. A no-op when
+// caching is disabled (NoCache) or no cache directory is configured.
 func (c *Client) invalidateCache() {
-	if c.cacheDir == "" {
+	if c.cacheDir == "" || c.NoCache {
 		return
 	}
 	_ = os.RemoveAll(c.cacheDir)
@@ -591,6 +592,30 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 		}
 	}
 
+	// A mutating attempt that reaches the wire may have committed
+	// server-side even when the client observes an error: a 5xx or 429
+	// after retries are exhausted, a transport error after the handler
+	// received the body, or a truncated response that fails io.ReadAll.
+	// The success-branch invalidateCache() below only covers the
+	// unambiguous success path, so without this deferred invalidation a
+	// follow-up GET within the 5-minute TTL would silently serve the
+	// pre-mutation snapshot after an ambiguous server-side commit.
+	// wireAttempted is set immediately before Do and gates the deferred
+	// invalidation: pre-wire failures (URL build, auth mint, ConfirmWrite
+	// rejection, request creation, form open) never attempted a wire
+	// request and must not evict a warm cache for a request that never
+	// reached the server. The Idempotency-Key comment above applies
+	// verbatim here — the client cannot distinguish "the server never saw
+	// it" from "the server committed but the response was lost."
+	var wireAttempted bool
+	if write {
+		defer func() {
+			if wireAttempted {
+				c.invalidateCache()
+			}
+		}()
+	}
+
 	const maxRetries = 3
 	var lastErr error
 
@@ -679,6 +704,7 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 			}
 		}
 
+		wireAttempted = true
 		resp, err := c.HTTPClient.Do(req)
 		if err != nil {
 			var nonRetryable *nonRetryableError
