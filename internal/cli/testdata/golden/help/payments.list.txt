@@ -11,7 +11,7 @@ Flags:
       --correlation-id string             Optional client-generated identifier for tracing a series of related requests.
       --customer-id customer_id           Search using the customer_id of a `charge` or `payout`.
       --default-page-size int             Default page size
-      --default-sort string               Default sort (one of: created_at, payment_date, effective_at, id, amount) (default "id")
+      --default-sort string               Default sort (one of: created_at, payment_date, effective_at, id, amount, updated_at) (default "id")
       --default-sort-order string         Default sort order (one of: asc, desc) (default "asc")
       --external-id external_id           Search using the external_id of a `charge` or `payout`.
       --funding-id funding_id             Search using the funding_id of a `charge` or `payout`.
@@ -40,7 +40,7 @@ Flags:
       --payment-type charge               Search by the type of a charge or `payout`. (default )
       --request-id string                 Optional client-generated identifier for tracing one request.
       --search-text charge                Search using a text string associated with a charge or `payout`.
-      --sort-by string                    Sort by (one of: created_at, payment_date, effective_at, id, amount) (default "id")
+      --sort-by string                    Sort by (one of: created_at, payment_date, effective_at, id, amount, updated_at) (default "id")
       --sort-order string                 Sort order (one of: asc, desc) (default "asc")
       --status-reason strings             Reason for latest payment status change. (default )
       --status-source strings             Source of latest payment status change. (default )
