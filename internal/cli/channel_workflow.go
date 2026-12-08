@@ -109,6 +109,35 @@ stored before a resource failed.`,
 				fmt.Fprintf(cmd.ErrOrStderr(), "  %s: %d synced\n", resource, res.Count)
 			}
 
+			// Sync dependent (parent-child) resources, mirroring newSyncCmd so
+			// archive honors its "fetches all syncable resources" contract for
+			// dependents too. capability_requests and any future dependent are
+			// owned by syncDependentResources — syncResourcePath has no entry for
+			// them, so the flat loop above silently skipped them and search/sql/
+			// workflow-status saw zero capability-request rows. The parent table
+			// (accounts) is synced first above, so the dependent walk finds
+			// parents immediately. parentFilter is nil (sync every dependent) and
+			// userParams is nil (archive has no --param flags), matching a bare
+			// `straddle sync`. humanFriendly is still forced on here so dependent
+			// progress and warnings route to stderr; archive's stdout stays clean
+			// for its own summary.
+			depResults := syncDependentResources(getter, s, "", full, 100, false, nil, nil, cmd.OutOrStdout())
+			totalResources := len(resources) + len(depResults)
+			for _, res := range depResults {
+				totalSynced += res.Count
+				if res.Err != nil {
+					resourceErrors = append(resourceErrors, res.Err)
+					fmt.Fprintf(cmd.ErrOrStderr(), "  %s: error: %v\n", res.Resource, res.Err)
+					continue
+				}
+				if res.Warn != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "  %s: warning: %v\n", res.Resource, res.Warn)
+					continue
+				}
+				resourcesSynced++
+				fmt.Fprintf(cmd.ErrOrStderr(), "  %s: %d synced\n", res.Resource, res.Count)
+			}
+
 			if flags.asJSON {
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
@@ -125,7 +154,7 @@ stored before a resource failed.`,
 			}
 
 			if len(resourceErrors) > 0 {
-				return fmt.Errorf("archive failed for %d of %d resources: %w", len(resourceErrors), len(resources), errors.Join(resourceErrors...))
+				return fmt.Errorf("archive failed for %d of %d resources: %w", len(resourceErrors), totalResources, errors.Join(resourceErrors...))
 			}
 			return nil
 		},

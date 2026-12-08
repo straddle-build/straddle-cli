@@ -17,16 +17,24 @@ import (
 func TestWorkflowArchiveReportsResourceFailures(t *testing.T) {
 	for _, mode := range []string{"human", "--json", "--agent"} {
 		for _, tc := range []struct {
-			name       string
-			status     int
-			all        bool
-			wantFailed bool
-			wantSynced int
+			name                string
+			status              int
+			all                 bool
+			wantFailed          bool
+			wantResourcesSynced int
+			wantTotalItems      int
 		}{
-			{"success", http.StatusOK, false, false, 8},
-			{"partial failure", http.StatusUnauthorized, false, true, 7},
-			{"total failure", http.StatusUnauthorized, true, true, 0},
-			{"access warning", http.StatusForbidden, false, false, 7},
+			// capability_requests (parent-child dependent) now runs after
+			// flat resources, mirroring `straddle sync`. When accounts fails
+			// (partial/total/access-warning) the dependent's parent table is
+			// empty, so it no-ops with a neutral syncResult (Count=0, no
+			// Err/Warn) — counted as a synced resource contributing 0 items,
+			// exactly as bare `straddle sync` classifies it. The command still
+			// exits non-zero because accounts (partial/total) is an Err.
+			{"success", http.StatusOK, false, false, 9, 9},
+			{"partial failure", http.StatusUnauthorized, false, true, 8, 7},
+			{"total failure", http.StatusUnauthorized, true, true, 1, 0},
+			{"access warning", http.StatusForbidden, false, false, 8, 7},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				isolateAPIConfig(t)
@@ -68,8 +76,8 @@ func TestWorkflowArchiveReportsResourceFailures(t *testing.T) {
 					if err := json.Unmarshal([]byte(stdout), &result); err != nil {
 						t.Fatalf("stdout must remain one JSON document: %v; %s", err, stdout)
 					}
-					if result.ResourcesSynced != tc.wantSynced || result.TotalItems != tc.wantSynced {
-						t.Errorf("summary=%+v, want %d synced resources and items", result, tc.wantSynced)
+					if result.ResourcesSynced != tc.wantResourcesSynced || result.TotalItems != tc.wantTotalItems {
+						t.Errorf("summary=%+v, want resources_synced=%d total_items=%d", result, tc.wantResourcesSynced, tc.wantTotalItems)
 					}
 				}
 				db, err := store.Open(dbPath, testStoreScope(t))
@@ -117,6 +125,15 @@ func TestWorkflowArchivePreservesPartialCountAfterMalformedLaterPage(t *testing.
 			_, _ = w.Write([]byte(`{"unexpected":"shape"}`))
 			return
 		}
+		// capability_requests per-parent endpoint: return an empty array so
+		// the dependent walk completes quickly and contributes 0 items while
+		// still being counted as a synced resource. The dependent's job is to
+		// run (regression for the archive-omits-dependents bug); whether it
+		// stores rows is asserted by TestWorkflowArchiveStoresDependentCapabilityRequests.
+		if strings.HasSuffix(r.URL.Path, "/capability_requests") {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
 		_, _ = w.Write([]byte(`[{"id":"kept"}]`))
 	}))
 	defer server.Close()
@@ -137,8 +154,12 @@ func TestWorkflowArchivePreservesPartialCountAfterMalformedLaterPage(t *testing.
 	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
 		t.Fatalf("stdout must remain one JSON document: %v; %s", err, stdout)
 	}
-	if result.ResourcesSynced != 7 || result.TotalItems != 107 {
-		t.Errorf("summary=%+v, want 7 completed resources and 107 stored items", result)
+	// capability_requests runs after the flat loop and no-ops with 0 items
+	// (empty per-parent responses), so it counts as 1 synced resource while
+	// the stored-item count is unchanged from the flat-only behavior: 100
+	// partial accounts + 7 other flat resources × 1 item = 107.
+	if result.ResourcesSynced != 8 || result.TotalItems != 107 {
+		t.Errorf("summary=%+v, want 8 completed resources (7 flat + capability_requests) and 107 stored items", result)
 	}
 	db, openErr := store.Open(dbPath, testStoreScope(t))
 	if openErr != nil {
