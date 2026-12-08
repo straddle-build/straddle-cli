@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -373,39 +372,68 @@ func TestClient_ReadOrPreWireFailureDoesNotInvalidateCache(t *testing.T) {
 	})
 }
 
-// TestClient_InvalidateCacheRespectsNoCache verifies that invalidateCache is
-// a no-op when NoCache is set. A failed mutation must not side-effect the
-// cache directory (or any other directory) when caching is disabled. This
-// also prevents test fixtures that set NoCache=true from clobbering the
-// developer's real ~/.cache/straddle/http.
-func TestClient_InvalidateCacheRespectsNoCache(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		mutateFn := func(resp *http.Response, _ *http.Request) (*http.Response, error) {
-			resp.StatusCode = http.StatusServiceUnavailable
-			resp.Body = io.NopCloser(strings.NewReader(`{"error":"failed"}`))
-			return resp, nil
-		}
-		client, _ := newCacheTestClient(t, mutateFn)
-		client.NoCache = true
+// TestClient_NoCacheMutationStillInvalidatesExistingCache verifies that
+// running a mutating request with NoCache=true still evicts previously cached
+// GET responses so subsequent cache-enabled reads do not return stale data.
+func TestClient_NoCacheMutationStillInvalidatesExistingCache(t *testing.T) {
+	cases := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantErr    bool
+	}{
+		{
+			name:       "200_success",
+			statusCode: http.StatusOK,
+			body:       `{"id":"ok"}`,
+			wantErr:    false,
+		},
+		{
+			name:       "503_exhausted",
+			statusCode: http.StatusServiceUnavailable,
+			body:       `{"error":"failed"}`,
+			wantErr:    true,
+		},
+	}
 
-		// Drop a sentinel file into the cache dir to prove it survives.
-		sentinel := filepath.Join(client.cacheDir, "sentinel.json")
-		if err := os.MkdirAll(client.cacheDir, 0o700); err != nil {
-			t.Fatalf("mkdir cache dir: %v", err)
-		}
-		if err := os.WriteFile(sentinel, []byte(`{"sentinel":true}`), 0o600); err != nil {
-			t.Fatalf("write sentinel: %v", err)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mutateFn := func(resp *http.Response, _ *http.Request) (*http.Response, error) {
+					resp.StatusCode = tc.statusCode
+					resp.Body = io.NopCloser(strings.NewReader(tc.body))
+					return resp, nil
+				}
+				client, _ := newCacheTestClient(t, mutateFn)
 
-		_, _, err := client.Post("/items", map[string]any{"amount": 100})
-		if err == nil {
-			t.Fatal("Post error = nil, want 5xx exhaustion")
-		}
+				before, err := client.Get("/items", nil)
+				if err != nil {
+					t.Fatalf("priming Get: %v", err)
+				}
+				if !strings.Contains(string(before), `"old"`) {
+					t.Fatalf("priming Get = %s, want old snapshot", before)
+				}
 
-		if _, statErr := os.Stat(sentinel); statErr != nil {
-			t.Fatalf("sentinel removed despite NoCache=true: %v", statErr)
-		}
-	})
+				client.NoCache = true
+				_, _, err = client.Post("/items", map[string]any{"amount": 100})
+				if tc.wantErr && err == nil {
+					t.Fatal("Post error = nil, want error")
+				}
+				if !tc.wantErr && err != nil {
+					t.Fatalf("Post unexpected error: %v", err)
+				}
+
+				client.NoCache = false
+				after, err := client.Get("/items", nil)
+				if err != nil {
+					t.Fatalf("post-mutation Get: %v", err)
+				}
+				if !strings.Contains(string(after), `"new"`) {
+					t.Fatalf("post-mutation Get = %s, want fresh snapshot after NoCache mutation", after)
+				}
+			})
+		})
+	}
 }
 
 // TestClient_InvalidateCacheRemovesDirWhenCacheEnabled verifies the positive

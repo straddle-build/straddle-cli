@@ -323,10 +323,9 @@ func (c *Client) writeCache(path string, params map[string]string, headers map[s
 
 // invalidateCache wholesale-removes the cache directory so the next read
 // after a mutation cannot return a stale snapshot. Selective per-resource
-// invalidation rejected: cache keys are opaque sha256 hashes. A no-op when
-// caching is disabled (NoCache) or no cache directory is configured.
+// invalidation rejected: cache keys are opaque sha256 hashes.
 func (c *Client) invalidateCache() {
-	if c.cacheDir == "" || c.NoCache {
+	if c.cacheDir == "" {
 		return
 	}
 	_ = os.RemoveAll(c.cacheDir)
