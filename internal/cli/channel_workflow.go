@@ -121,7 +121,7 @@ stored before a resource failed.`,
 			// `straddle sync`. humanFriendly is still forced on here so dependent
 			// progress and warnings route to stderr; archive's stdout stays clean
 			// for its own summary.
-			depResults := syncDependentResources(getter, s, "", full, 100, false, nil, nil)
+			depResults := syncDependentResources(getter, s, "", full, 100, false, nil, nil, cmd.OutOrStdout())
 			totalResources := len(resources) + len(depResults)
 			for _, res := range depResults {
 				totalSynced += res.Count
