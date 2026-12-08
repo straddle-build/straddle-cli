@@ -884,7 +884,7 @@ func TestUnsupportedReasonsRejectsGeneratedParameterNames(t *testing.T) {
 func TestUnsupportedReasonsRejectsReservedGeneratedFlagNames(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"account", "json", "config", "help", "version"} {
+	for _, name := range []string{"account", "json", "config", "help", "version", "all"} {
 		t.Run(name, func(t *testing.T) {
 			op := apisync.Operation{
 				OperationID: "ListWidgets",
