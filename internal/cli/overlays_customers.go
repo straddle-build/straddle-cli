@@ -79,6 +79,7 @@ func init() {
 		example: "  straddle customers review update-customer 550e8400-e29b-41d4-a716-446655440000 --status verified",
 		aliases: []string{"update"},
 		flags: []flagOverlay{
+			{name: "status", usage: "Customer review status (required explicitly, including with --stdin)", enumSet: true, enum: []string{"verified", "rejected"}, requireExplicit: true},
 			{name: "stdin", usage: "Read request body as JSON from stdin"},
 		},
 		resource: "review",

@@ -28,6 +28,13 @@ import (
 
 const BinaryResponseHeader = "X-Straddle-Binary-Response"
 
+// cacheTTL is the maximum age of a read-through HTTP GET cache entry. An
+// entry past this age is both ignored for replay and removed from disk so
+// the TTL governs on-disk retention, not just replay eligibility. Cached
+// bodies routinely contain customer PII, so expired entries must not
+// linger until a later mutation wholesale-invalidates the cache directory.
+const cacheTTL = 5 * time.Minute
+
 // userAgentProduct is the product token sent on every outbound request.
 // The Straddle API parses User-Agent as an RFC 9110 product list and
 // answers HTTP 500 to module-path style values such as
@@ -287,7 +294,15 @@ func normalizedHeaderKey(prefix string, headers map[string]string) string {
 func (c *Client) readCache(path string, params map[string]string, headers map[string]string) (json.RawMessage, bool) {
 	cacheFile := filepath.Join(c.cacheDir, c.cacheKey(path, params, headers)+".json")
 	info, err := os.Stat(cacheFile)
-	if err != nil || time.Since(info.ModTime()) > 5*time.Minute {
+	if err != nil {
+		return nil, false
+	}
+	if time.Since(info.ModTime()) > cacheTTL {
+		// Remove expired entries so the TTL governs on-disk retention rather
+		// than merely replay eligibility. A cached body may contain unmasked
+		// PII; without this it lingers until a later mutation wholesale-
+		// invalidates the cache directory (or forever, in read-only sessions).
+		_ = os.Remove(cacheFile)
 		return nil, false
 	}
 	data, err := os.ReadFile(cacheFile) //nolint:gosec // path is sha256-derived inside the owned cache dir

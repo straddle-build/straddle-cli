@@ -403,6 +403,12 @@ func executeSurface(cmd *cobra.Command, flags *rootFlags, s surface.Surface, req
 		if resource := cmd.Annotations["straddle:resource"]; resource != "" {
 			resourceType = resource
 		}
+		if isSensitiveResourceType(resourceType) {
+			// Unmasked/revealed responses carry PII (SSN, DOB, address) and
+			// must never be persisted to the read-through HTTP cache on disk,
+			// mirroring writeThroughCache's exclusion from the SQLite store.
+			c.NoCache = true
+		}
 		var data json.RawMessage
 		var provenance DataProvenance
 		if cmd.Flags().Lookup("all") != nil {

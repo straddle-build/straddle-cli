@@ -3,10 +3,13 @@
 package client
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -270,5 +273,73 @@ func TestClient_GETCacheDistinguishesAmbiguousParams(t *testing.T) {
 	}
 	if requests != 2 {
 		t.Fatalf("requests = %d, want 2 distinct cache entries", requests)
+	}
+}
+
+// TestClient_ReadCacheRemovesExpiredFile is the defense-in-depth half of the
+// sensitive-envelope cache fix: the 5-minute TTL must govern on-disk retention,
+// not just replay eligibility. A body past its TTL (which may contain unmasked
+// PII) is deleted when readCache touches it, so it cannot linger until a later
+// mutation wholesale-invalidates the cache directory.
+func TestClient_ReadCacheRemovesExpiredFile(t *testing.T) {
+	t.Parallel()
+
+	client := New(&config.Config{BaseURL: "https://api.example.com"}, time.Second, 0)
+	client.cacheDir = t.TempDir()
+
+	path := "/v1/charges/ch_1"
+	body := json.RawMessage(`{"id":"ch_1","ssn":"123-45-6789"}`)
+	client.writeCache(path, nil, nil, body)
+	cacheFile := filepath.Join(client.cacheDir, client.cacheKey(path, nil, nil)+".json")
+
+	past := time.Now().Add(-2 * cacheTTL)
+	if err := os.Chtimes(cacheFile, past, past); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	if _, ok := client.readCache(path, nil, nil); ok {
+		t.Fatal("readCache returned expired entry, want miss")
+	}
+	if _, err := os.Stat(cacheFile); !os.IsNotExist(err) {
+		t.Fatalf("expired cache file still on disk; stat err = %v, want IsNotExist", err)
+	}
+}
+
+// TestClient_ReadCacheKeepsFreshFile is the positive control for the retention
+// change: an entry within its TTL is still served and left on disk.
+func TestClient_ReadCacheKeepsFreshFile(t *testing.T) {
+	t.Parallel()
+
+	client := New(&config.Config{BaseURL: "https://api.example.com"}, time.Second, 0)
+	client.cacheDir = t.TempDir()
+
+	path := "/v1/charges/ch_1"
+	body := json.RawMessage(`{"id":"ch_1","status":"pending"}`)
+	client.writeCache(path, nil, nil, body)
+	cacheFile := filepath.Join(client.cacheDir, client.cacheKey(path, nil, nil)+".json")
+
+	got, ok := client.readCache(path, nil, nil)
+	if !ok {
+		t.Fatal("readCache missed a fresh entry")
+	}
+	if string(got) != string(body) {
+		t.Fatalf("readCache body = %s, want %s", got, body)
+	}
+	if _, err := os.Stat(cacheFile); err != nil {
+		t.Fatalf("fresh cache file removed; stat err = %v", err)
+	}
+}
+
+// TestClient_ReadCacheNoFileIsMiss confirms a missing cache entry is a clean
+// miss without any removal side effect (regression guard for the Stat-error
+// branch split out from the expired branch).
+func TestClient_ReadCacheNoFileIsMiss(t *testing.T) {
+	t.Parallel()
+
+	client := New(&config.Config{BaseURL: "https://api.example.com"}, time.Second, 0)
+	client.cacheDir = t.TempDir()
+
+	if _, ok := client.readCache("/v1/charges/missing", nil, nil); ok {
+		t.Fatal("readCache hit a non-existent entry")
 	}
 }

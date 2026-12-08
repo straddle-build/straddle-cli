@@ -423,7 +423,7 @@ command straddle customers review update-customer
   --help type=bool default="false" usage="help for update-customer"
   --idempotency-key type=string default="" usage="Optional client-generated key for an idempotent request."
   --request-id type=string default="" usage="Optional client-generated identifier for tracing one request."
-  --status type=string default="" usage="The final status of the customer review."
+  --status type=string default="" usage="Customer review status (required explicitly, including with --stdin)"
   --stdin type=bool default="false" usage="Read request body as JSON from stdin"
 command straddle customers unmasked
   --help type=bool default="false" usage="help for unmasked"
