@@ -68,10 +68,9 @@ type Store struct {
 	// writeMu serializes all DB writes. Read paths bypass the lock and run
 	// concurrently against WAL. Resource-level concurrency in sync.go.tmpl
 	// is 1 (one goroutine per resource via len(resources)-sized work channel)
-	// — read-then-write sequences (e.g., GetSyncCursor → SaveSyncState) are
+	// — read-then-write sequences (e.g., GetSyncState → SaveSyncState) are
 	// race-free by construction within a resource.
 	writeMu sync.Mutex
-	path    string
 	// scope is fixed at open; every query and write in this file filters
 	// or stamps it, and the raw *sql.DB is never exposed.
 	scope Scope
@@ -117,7 +116,7 @@ func OpenWithContext(ctx context.Context, dbPath string, scope Scope) (*Store, e
 	// iteration). Writes are still serialized by SQLite's WAL lock.
 	db.SetMaxOpenConns(2)
 
-	s := &Store{db: db, path: dbPath, scope: scope}
+	s := &Store{db: db, scope: scope}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("running migrations: %w", err)
@@ -138,11 +137,6 @@ func OpenWithContext(ctx context.Context, dbPath string, scope Scope) (*Store, e
 
 func (s *Store) Close() error {
 	return s.db.Close()
-}
-
-// Path returns the on-disk path of the backing SQLite file.
-func (s *Store) Path() string {
-	return s.path
 }
 
 // SchemaVersion reads PRAGMA user_version, which is stamped by migrate().
@@ -3836,29 +3830,6 @@ func (s *Store) GetSyncState(resourceType string) (cursor string, lastSynced tim
 	return
 }
 
-// SaveSyncCursor stores the pagination cursor for a resource type.
-func (s *Store) SaveSyncCursor(resourceType, cursor string) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(
-		`INSERT INTO sync_state (scope_environment, scope_account, resource_type, last_cursor, last_synced_at, total_count)
-		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, 0)
-		 ON CONFLICT(scope_environment, scope_account, resource_type) DO UPDATE SET last_cursor = excluded.last_cursor, last_synced_at = CURRENT_TIMESTAMP`,
-		s.scope.Environment, s.scope.Account, resourceType, cursor,
-	)
-	return err
-}
-
-// GetSyncCursor returns the last pagination cursor for a resource type.
-func (s *Store) GetSyncCursor(resourceType string) string {
-	var cursor sql.NullString
-	_ = s.db.QueryRow("SELECT last_cursor FROM sync_state WHERE scope_environment = ? AND scope_account = ? AND resource_type = ?", s.scope.Environment, s.scope.Account, resourceType).Scan(&cursor)
-	if cursor.Valid {
-		return cursor.String
-	}
-	return ""
-}
-
 // ListIDs returns all IDs from a resource's domain table, or from the generic
 // resources table if no domain table exists. Used by dependent sync to iterate parents.
 //
@@ -3965,24 +3936,6 @@ func (s *Store) ListField(resourceType, field string) ([]string, error) {
 		}
 	}
 	return values, rows.Err()
-}
-
-// GetLastSyncedAt returns the last sync timestamp for a resource type.
-func (s *Store) GetLastSyncedAt(resourceType string) string {
-	var ts sql.NullString
-	_ = s.db.QueryRow("SELECT last_synced_at FROM sync_state WHERE scope_environment = ? AND scope_account = ? AND resource_type = ?", s.scope.Environment, s.scope.Account, resourceType).Scan(&ts)
-	if ts.Valid {
-		return ts.String
-	}
-	return ""
-}
-
-// ClearSyncCursors resets all sync state for a full resync.
-func (s *Store) ClearSyncCursors() error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	_, err := s.db.Exec("DELETE FROM sync_state WHERE scope_environment = ? AND scope_account = ?", s.scope.Environment, s.scope.Account)
-	return err
 }
 
 func (s *Store) Count(resourceType string) (int, error) {

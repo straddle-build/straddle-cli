@@ -92,8 +92,13 @@ func TestAccountHeaderMatrix(t *testing.T) {
 				args := accountHeaderMatrixArgs(prefix, argumentSet, withAccount)
 				recorder.reset()
 				body := "{}"
-				if registered.Endpoint == "customers.update" {
+				switch registered.Endpoint {
+				case "customers.update":
 					body = `{"status":"review"}`
+				case "customers.set-customer-verification-decision":
+					body = `{"status":"verified"}`
+				case "paykeys.set-paykey-verification-decision":
+					body = `{"status":"active"}`
 				}
 				_, stderr, err := runRootForAPITest(t, args, body)
 				if err != nil {

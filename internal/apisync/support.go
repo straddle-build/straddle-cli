@@ -136,6 +136,7 @@ func generatedReservedFlagOwners() map[string]string {
 		"account":               "inherited --account flag",
 		"agent":                 "inherited --agent flag",
 		"allow-partial-failure": "inherited --allow-partial-failure flag",
+		"all":                   "pagination --all flag",
 		"compact":               "inherited --compact flag",
 		"config":                "inherited --config flag",
 		"csv":                   "inherited --csv flag",
