@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -79,6 +80,26 @@ type rootFlags struct {
 	// non-stdout sink. Flushed to the sink after Execute returns.
 	deliverBuf  *bytes.Buffer
 	deliverSink DeliverSink
+
+	// out is the resolved Cobra output writer (cmd.OutOrStdout()),
+	// captured in PersistentPreRunE so helpers that lack a *cobra.Command
+	// reference (writeNoop, writeAPIErrorEnvelope) can still route through
+	// the same writer --deliver tees. nil falls back to os.Stdout in the
+	// helpers, preserving correctness for unit tests that bypass PreRun.
+	out io.Writer
+}
+
+// syncWriter serializes concurrent Write calls so multi-goroutine commands
+// such as `straddle sync` do not race on deliverBuf or interleave NDJSON lines.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
 }
 
 // RootCmd returns the Cobra command tree without executing it, for tests
@@ -226,7 +247,7 @@ See README.md or the bundled SKILL.md for recipes.`,
 			flags.deliverSink = sink
 			if sink.Scheme != "stdout" && sink.Scheme != "" {
 				flags.deliverBuf = &bytes.Buffer{}
-				cmd.SetOut(io.MultiWriter(os.Stdout, flags.deliverBuf))
+				cmd.SetOut(&syncWriter{w: io.MultiWriter(os.Stdout, flags.deliverBuf)})
 			}
 		}
 		if flags.profileName != "" {
@@ -279,6 +300,10 @@ See README.md or the bundled SKILL.md for recipes.`,
 		// without a straddle:endpoint annotation.
 		currentResource = resourceFromEndpoint(cmd.Annotations["straddle:endpoint"])
 		flags.confirmWrite = productionWriteConfirmation(cmd, flags)
+		// Resolve the Cobra output writer so helpers without a *cobra.Command
+		// reference can route output through the same writer --deliver captured
+		// above via cmd.SetOut(io.MultiWriter(os.Stdout, deliverBuf)).
+		flags.out = cmd.OutOrStdout()
 		return nil
 	}
 	rootCmd.AddCommand(newAccountsCmd(flags))

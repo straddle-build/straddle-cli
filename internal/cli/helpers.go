@@ -487,7 +487,11 @@ type noopResult struct {
 
 func writeNoop(flags *rootFlags, reason, prose string) error {
 	if flags != nil && flags.asJSON {
-		return json.NewEncoder(os.Stdout).Encode(noopResult{Status: "noop", Reason: reason})
+		out := flags.out
+		if out == nil {
+			out = os.Stdout
+		}
+		return json.NewEncoder(out).Encode(noopResult{Status: "noop", Reason: reason})
 	}
 	fmt.Fprintln(os.Stderr, prose)
 	return nil
@@ -497,7 +501,11 @@ func writeAPIErrorEnvelope(flags *rootFlags, err error, code int) {
 	if flags == nil || !flags.asJSON {
 		return
 	}
-	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+	out := flags.out
+	if out == nil {
+		out = os.Stdout
+	}
+	_ = json.NewEncoder(out).Encode(map[string]any{
 		"error": err.Error(),
 		"code":  code,
 	})
