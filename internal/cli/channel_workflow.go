@@ -94,7 +94,7 @@ stored before a resource failed.`,
 			defer func() { humanFriendly = prevHumanFriendly }()
 
 			for _, resource := range resources {
-				res := syncResource(getter, s, resource, "", full, 100, false, nil)
+				res := syncResource(getter, s, resource, "", full, 100, false, nil, cmd.OutOrStdout())
 				totalSynced += res.Count
 				if res.Err != nil {
 					resourceErrors = append(resourceErrors, res.Err)

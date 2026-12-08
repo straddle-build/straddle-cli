@@ -94,6 +94,12 @@ func newCashflowCmd(flags *rootFlags) *cobra.Command {
 				if !in {
 					continue
 				}
+				// Terminal payments (failed/cancelled) never settled and reversed
+				// payments came back, so they must not count as moved cash. Mirrors
+				// the reconcile command's established status policy.
+				if isReturnStatus(p.Status) || p.Status == "cancelled" {
+					continue
+				}
 				b := &dayBuckets[idx]
 				switch p.PaymentType {
 				case "payout":

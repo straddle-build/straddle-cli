@@ -216,11 +216,11 @@ var listEnvelopeMetadataKeys = map[string]bool{
 	"next": true, "prev": true, "previous": true, "first": true, "last": true,
 }
 
-// writeThroughCache upserts nonsensitive live API results into the local SQLite
-// store so full-text search includes resources returned by API reads, not just
-// explicit syncs. Unmasked and revealed responses are excluded because they contain
-// sensitive data. The function ignores local write failures because the live API
-// request already succeeded.
+// sensitiveResourceTypes names API response envelopes that carry unmasked PII
+// (SSN, DOB, address). Their bodies must never be persisted to disk for offline
+// reuse, so both on-disk persistence paths enforce one policy via
+// isSensitiveResourceType: the SQLite write-through cache (writeThroughCache)
+// and the read-through HTTP GET cache (executeSurface forces client.NoCache).
 func isObjectResponseEnvelope(envelope map[string]json.RawMessage) bool {
 	if _, ok := envelope["meta"]; !ok {
 		return false
@@ -233,8 +233,27 @@ func isObjectResponseEnvelope(envelope map[string]json.RawMessage) bool {
 	return json.Unmarshal(envelope["data"], &object) == nil && object != nil
 }
 
+// sensitiveResourceTypes are excluded from every on-disk persistence path.
+var sensitiveResourceTypes = map[string]bool{
+	"unmask":   true,
+	"unmasked": true,
+	"reveal":   true,
+}
+
+// isSensitiveResourceType reports whether resourceType names a sensitive
+// unmask/reveal envelope whose response body must never be persisted
+// locally.
+func isSensitiveResourceType(resourceType string) bool {
+	return sensitiveResourceTypes[resourceType]
+}
+
+// writeThroughCache upserts nonsensitive live API results into the local SQLite
+// store so full-text search includes resources returned by API reads, not just
+// explicit syncs. Unmasked and revealed responses are excluded because they contain
+// sensitive data. The function ignores local write failures because the live API
+// request already succeeded.
 func writeThroughCache(ctx context.Context, resourceType string, data json.RawMessage) {
-	if resourceType == "unmask" || resourceType == "unmasked" || resourceType == "reveal" {
+	if isSensitiveResourceType(resourceType) {
 		return
 	}
 

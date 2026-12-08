@@ -128,6 +128,40 @@ func TestWriteThroughCacheSkipsRevealEnvelope(t *testing.T) {
 	}
 }
 
+// TestIsSensitiveResourceType pins the single source of truth for the sensitive
+// envelope set that every on-disk persistence path (SQLite write-through and
+// the read-through HTTP GET cache) refuses to persist.
+func TestIsSensitiveResourceType(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		resourceType string
+		want         bool
+	}{
+		{"unmask", true},
+		{"unmasked", true},
+		{"reveal", true},
+		{"charges", false},
+		{"payouts", false},
+		{"customers", false},
+		{"paykeys", false},
+		{"linked-bank-accounts", false},
+		{"representatives", false},
+		{"", false},
+		{"UNMASK", false},  // policy is case-sensitive by design
+		{"unmask ", false}, // no trimming; callers pass canonical values
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.resourceType, func(t *testing.T) {
+			t.Parallel()
+			if got := isSensitiveResourceType(tc.resourceType); got != tc.want {
+				t.Fatalf("isSensitiveResourceType(%q) = %v, want %v", tc.resourceType, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResolveReadRequestWritesDetailForOfflineLookup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

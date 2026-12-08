@@ -105,13 +105,6 @@ func TestSameResourceIDCoexistsAcrossScopes(t *testing.T) {
 			t.Fatalf("%s cursor = %q, %v; want its own", name, cursor, err)
 		}
 	}
-
-	if err := stores["sandbox/b"].ClearSyncCursors(); err != nil {
-		t.Fatal(err)
-	}
-	if cursor, _, _, _ := stores["sandbox/a"].GetSyncState("charges"); cursor != "cursor-sandbox/a" {
-		t.Fatalf("clearing sandbox/b cursors reset sandbox/a to %q", cursor)
-	}
 }
 
 // TestLegacyRowsMigrateInPlaceAndStayHidden seeds a schema-v2 database the

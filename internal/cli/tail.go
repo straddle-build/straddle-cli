@@ -75,7 +75,7 @@ native streaming instead of polling.`,
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 
-			enc := json.NewEncoder(os.Stdout)
+			enc := json.NewEncoder(cmd.OutOrStdout())
 
 			fmt.Fprintf(os.Stderr, "Tailing %s every %s (Ctrl+C to stop)\n", resource, interval)
 

@@ -1072,3 +1072,77 @@ func TestBindSurfaceRequiredProfileFalse(t *testing.T) {
 		t.Fatalf("body = %#v, want %#v", req.Body, wantBody)
 	}
 }
+
+// enumSetEqual reports whether two enum slices hold the same distinct values.
+// Overlays that set enumSet author the runtime-allowed set as a straddle:enum
+// annotation that overrides the contract-generated enum, so the annotation must
+// not drift from the contract enum (neither missing nor extra values).
+func enumSetEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := make(map[string]int, len(a))
+	for _, v := range a {
+		counts[v]++
+	}
+	for _, v := range b {
+		counts[v]--
+		if counts[v] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// TestOverlayEnumAnnotationMatchesContract guards against overlay enum drift:
+// every straddle:enum annotation written by an overlay must match the
+// contract-generated enum for the same flag. When they diverge, a contract-valid
+// value is rejected (or a contract-invalid value accepted) at bind time because
+// validateSurfaceEnum treats a non-empty annotation as authoritative.
+func TestOverlayEnumAnnotationMatchesContract(t *testing.T) {
+	commands := map[string]*cobra.Command{}
+	var walk func(*cobra.Command)
+	walk = func(cmd *cobra.Command) {
+		if endpoint := cmd.Annotations["straddle:endpoint"]; endpoint != "" {
+			commands[endpoint] = cmd
+		}
+		for _, child := range cmd.Commands() {
+			walk(child)
+		}
+	}
+	walk(RootCmd())
+
+	checked := 0
+	for _, s := range registeredSurfaces() {
+		cmd := commands[s.Endpoint]
+		if cmd == nil {
+			continue
+		}
+		for _, definition := range s.Flags {
+			if len(definition.Enum) == 0 {
+				continue
+			}
+			flag := cmd.Flags().Lookup(definition.Name)
+			if flag == nil {
+				continue
+			}
+			annotated, exists := flag.Annotations["straddle:enum"]
+			if !exists || len(annotated) == 0 {
+				continue
+			}
+			checked++
+			if !enumSetEqual(annotated, definition.Enum) {
+				t.Errorf("%s --%s overlay enum %v != contract enum %v; a stray annotation narrows or broadens the contract-allowed set (was the bug for payments.list sort-by/default-sort missing updated_at)",
+					s.Endpoint, definition.Name, annotated, definition.Enum)
+			}
+			for _, value := range definition.Enum {
+				if err := validateSurfaceEnum(cmd, definition, []string{value}); err != nil {
+					t.Errorf("%s --%s contract value %q rejected: %v", s.Endpoint, definition.Name, value, err)
+				}
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no overlay enum annotations found to compare against contract enums")
+	}
+}
