@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/straddle-build/straddle-cli/internal/store"
 )
 
 // deliverTestEnv isolates env vars for a --deliver capture test. Mirrors the
@@ -366,4 +368,69 @@ func TestSyncErrorEnvelopeOutputCapturedByDeliver(t *testing.T) {
 	}
 
 	assertEveryLineValidJSON(t, buf)
+}
+
+// stubConcurrentSyncGetter returns static list payloads without touching
+// shared Config state so the race test isolates syncResource + --deliver writer
+// synchronization.
+type stubConcurrentSyncGetter struct{}
+
+func (stubConcurrentSyncGetter) Get(string, map[string]string) (json.RawMessage, error) {
+	return json.RawMessage(`[{"id":"rec1"},{"id":"rec2"}]`), nil
+}
+
+func (stubConcurrentSyncGetter) RateLimit() float64 { return 0 }
+
+// TestSyncConcurrentOutputCapturedByDeliver verifies that concurrent
+// syncResource workers writing to the --deliver writer installed by
+// PersistentPreRunE do not race on deliverBuf or corrupt NDJSON framing.
+func TestSyncConcurrentOutputCapturedByDeliver(t *testing.T) {
+	deliverTestEnv(t, "http://127.0.0.1:1")
+	db, err := store.Open(filepath.Join(t.TempDir(), "data.db"), testStoreScope(t))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+
+	var flags rootFlags
+	cmd := newRootCmd(&flags)
+	flags.deliverSpec = "file:" + filepath.Join(t.TempDir(), "concurrent.ndjson")
+	if err := cmd.PersistentPreRunE(cmd, nil); err != nil {
+		t.Fatalf("PersistentPreRunE failed: %v", err)
+	}
+
+	out := cmd.OutOrStdout()
+	resources := []string{"customers", "payments", "paykeys", "organizations"}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(resources))
+	for _, resName := range resources {
+		wg.Add(1)
+		go func(resource string) {
+			defer wg.Done()
+			res := syncResource(stubConcurrentSyncGetter{}, db, resource, "", false, 1, false, nil, out)
+			if res.Err != nil {
+				errs <- res.Err
+			}
+		}(resName)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent syncResource error: %v", err)
+	}
+
+	assertDeliverBufNonEmpty(t, &flags)
+	buf := flags.deliverBuf.Bytes()
+	assertEveryLineValidJSON(t, buf)
+
+	for _, resName := range resources {
+		wantStart := `"event":"sync_start","resource":"` + resName + `"`
+		wantComplete := `"event":"sync_complete","resource":"` + resName + `"`
+		if !bytes.Contains(buf, []byte(wantStart)) {
+			t.Errorf("deliverBuf missing %s\ndeliverBuf:\n%s", wantStart, string(buf))
+		}
+		if !bytes.Contains(buf, []byte(wantComplete)) {
+			t.Errorf("deliverBuf missing %s\ndeliverBuf:\n%s", wantComplete, string(buf))
+		}
+	}
 }

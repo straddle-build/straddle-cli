@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -86,6 +87,19 @@ type rootFlags struct {
 	// the same writer --deliver tees. nil falls back to os.Stdout in the
 	// helpers, preserving correctness for unit tests that bypass PreRun.
 	out io.Writer
+}
+
+// syncWriter serializes concurrent Write calls so multi-goroutine commands
+// such as `straddle sync` do not race on deliverBuf or interleave NDJSON lines.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
 }
 
 // RootCmd returns the Cobra command tree without executing it, for tests
@@ -233,7 +247,7 @@ See README.md or the bundled SKILL.md for recipes.`,
 			flags.deliverSink = sink
 			if sink.Scheme != "stdout" && sink.Scheme != "" {
 				flags.deliverBuf = &bytes.Buffer{}
-				cmd.SetOut(io.MultiWriter(os.Stdout, flags.deliverBuf))
+				cmd.SetOut(&syncWriter{w: io.MultiWriter(os.Stdout, flags.deliverBuf)})
 			}
 		}
 		if flags.profileName != "" {
