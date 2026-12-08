@@ -10,7 +10,7 @@ func init() {
 		flags: []flagOverlay{
 			{name: "customer-id", usage: "Search using the `customer_id` of a `charge` or `payout`."},
 			{name: "default-page-size", usage: "Default page size"},
-			{name: "default-sort", usage: "Default sort (one of: created_at, payment_date, effective_at, id, amount)", enumSet: true, enum: []string{"created_at", "payment_date", "effective_at", "id", "amount"}},
+			{name: "default-sort", usage: "Default sort (one of: created_at, payment_date, effective_at, id, amount, updated_at)", enumSet: true, enum: []string{"created_at", "payment_date", "effective_at", "id", "amount", "updated_at"}},
 			{name: "default-sort-order", usage: "Default sort order (one of: asc, desc)", enumSet: true, enum: []string{"asc", "desc"}},
 			{name: "external-id", usage: "Search using the `external_id` of a `charge` or `payout`."},
 			{name: "funding-id", usage: "Search using the `funding_id` of a `charge` or `payout`."},
@@ -31,7 +31,7 @@ func init() {
 			{name: "payment-status", usage: "Search by the status of a `charge` or `payout`.", defaultSet: true, defaultVal: ""},
 			{name: "payment-type", usage: "Search by the type of a `charge` or `payout`.", defaultSet: true, defaultVal: ""},
 			{name: "search-text", usage: "Search using a text string associated with a `charge` or `payout`."},
-			{name: "sort-by", usage: "Sort by (one of: created_at, payment_date, effective_at, id, amount)", enumSet: true, enum: []string{"created_at", "payment_date", "effective_at", "id", "amount"}},
+			{name: "sort-by", usage: "Sort by (one of: created_at, payment_date, effective_at, id, amount, updated_at)", enumSet: true, enum: []string{"created_at", "payment_date", "effective_at", "id", "amount", "updated_at"}},
 			{name: "sort-order", usage: "Sort order (one of: asc, desc)", enumSet: true, enum: []string{"asc", "desc"}},
 			{name: "status-reason", usage: "Reason for latest payment status change.", defaultSet: true, defaultVal: ""},
 			{name: "status-source", usage: "Source of latest payment status change.", defaultSet: true, defaultVal: ""},
