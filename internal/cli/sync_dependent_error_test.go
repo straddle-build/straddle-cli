@@ -480,7 +480,23 @@ func TestSyncDependentParentQueryFailureCLI(t *testing.T) {
 				return
 			}
 
-			decodeSyncNDJSONLines(t, res.stdout)
+			errorEvents := 0
+			for _, event := range decodeSyncNDJSONLines(t, res.stdout) {
+				if event["event"] != "sync_error" {
+					continue
+				}
+				errorEvents++
+				message, _ := event["error"].(string)
+				if event["resource"] != "capability_requests" || !strings.Contains(message, "querying parent table accounts:") || !strings.Contains(message, "no such column: id") {
+					t.Errorf("sync_error does not identify the failed lookup: %v", event)
+				}
+				if _, ok := event["parent"]; ok {
+					t.Errorf("sync_error has a parent ID before lookup succeeded: %v", event)
+				}
+			}
+			if errorEvents != tc.wantErrored {
+				t.Errorf("got %d sync_error events, want %d\nstdout: %s", errorEvents, tc.wantErrored, res.stdout)
+			}
 			summary := parseSyncSummary(t, res.stdout)
 			if summary.Success != tc.wantSuccess || summary.Errored != tc.wantErrored || summary.Warned != tc.wantWarned || summary.Resources != tc.wantResources {
 				t.Errorf("sync_summary = {success:%d errored:%d warned:%d resources:%d}, want {success:%d errored:%d warned:%d resources:%d}\nstdout: %s",

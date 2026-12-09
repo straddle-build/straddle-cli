@@ -1277,7 +1277,11 @@ func syncDependentResource(c interface {
 		parentIDs, err = db.ListIDs(dep.ParentTable)
 	}
 	if err != nil {
-		return syncResult{Resource: dep.Name, Err: fmt.Errorf("querying parent table %s: %w", dep.ParentTable, err), Duration: time.Since(started)}
+		err = fmt.Errorf("querying parent table %s: %w", dep.ParentTable, err)
+		if !humanFriendly {
+			fmt.Fprintln(out, syncErrorJSON(dep.Name, "", err))
+		}
+		return syncResult{Resource: dep.Name, Err: err, Duration: time.Since(started)}
 	}
 	if len(parentIDs) == 0 {
 		if humanFriendly {
