@@ -6,9 +6,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
+
+func TestExecuteUnknownCommandStderr(t *testing.T) {
+	args := os.Args
+	t.Cleanup(func() { os.Args = args })
+	for _, tc := range []struct{ command, displayed string }{
+		{"unknownsynthetic", "unknownsynthetic"},
+		{"sk_test_" + "synthetic123", "[REDACTED]"},
+	} {
+		os.Args = []string{"straddle", tc.command}
+		var err error
+		stderr := captureStderr(t, func() { err = Execute() })
+		want := fmt.Sprintf("Error: unknown command %q for \"straddle\"\nRun 'straddle --help' for usage.\n", tc.displayed)
+		if stderr != want || ExitCode(err) != 2 {
+			t.Errorf("Execute(%q): stderr %q, code %d; want %q, code 2", tc.command, stderr, ExitCode(err), want)
+		}
+	}
+}
 
 // TestIsCobraUsageError covers the six pre-RunE error shapes Cobra and
 // pflag can produce before any user RunE runs. Each must be detected so
