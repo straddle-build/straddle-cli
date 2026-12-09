@@ -152,6 +152,7 @@ These are the command families that make this repo more than a direct API wrappe
 - `feedback` — collect or list feedback records.
 - `tail` — stream or inspect recent event output.
 - `events tail` — read notifications from the dashboard's polling endpoint (not the Straddle API): print in order, commit only what was shown or forwarded, optionally forward to a local URL (`internal/cli/events_tail.go`).
+- `webhook fire` — send signed Straddle webhook events (standard or FIFO format) to a receiver URL and check each answer, optionally including a redelivery and a tampered signature; reads the secret from `STRADDLE_WEBHOOK_SECRET` or stdin and never prints it; refuses plain HTTP except to loopback (`internal/cli/webhook.go`).
 - `workflow` / `workflow archive` / `workflow status` — channel/workflow helpers.
 - `api` - inspect API capabilities, browse hidden interfaces, and call raw API paths.
 - `import` — import data from a JSONL file via API create/upsert calls.

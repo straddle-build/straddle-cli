@@ -123,6 +123,23 @@ The following commands answer common operational questions using synced data.
 
 A local report reflects the last sync. Check a payment's current API status before acting on it. See [local data and analytics](docs/usage.md#sync-and-query-local-data) for freshness, strict sync checks, and search options.
 
+## Test your webhook receiver
+
+Send signed Straddle webhook events to your receiver and check its answers:
+
+```sh
+export STRADDLE_WEBHOOK_SECRET=whsec_...
+straddle webhook fire http://localhost:3000/webhooks
+```
+
+`webhook fire` sends `paykey.review`, `paykey.active`, `charge.paid`, `charge.reversed`, and `payout.paid` for one account, customer, paykey, charge, and payout, signed the way Straddle signs them. `--event` picks the events and their order. A delivery passes on a 2xx response. A redirect fails, as it does for Straddle. The command reports each check and exits non-zero when any check fails.
+
+- `--format fifo` sends every event in one ordered batch with `svix-*` headers, for a FIFO endpoint. The default, `standard`, sends one event per request with `webhook-*` headers.
+- `--duplicate` redelivers each message with the same message ID and `event_id`. The receiver must accept it again with 2xx.
+- `--invalid-signature` also sends a message with a tampered signature. The receiver must reject it with 4xx.
+
+Copy the signing secret shown with your webhook endpoint in the Straddle dashboard. The command reads it from `STRADDLE_WEBHOOK_SECRET`, or from standard input with `--secret-stdin`, and never prints the secret or the signatures. The URL must use HTTPS, or HTTP on `localhost`, `127.0.0.1`, or `::1`.
+
 ## Output formats
 
 Commands use human-readable output in a terminal and JSON when piped. Select JSON explicitly for scripts:
