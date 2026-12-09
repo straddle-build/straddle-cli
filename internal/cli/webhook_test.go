@@ -69,10 +69,11 @@ type receivedWebhook struct {
 }
 
 // webhookTestReceiver records every delivery and verifies its signature.
-// By default it answers 204 to a verified delivery and 401 otherwise.
+// By default it answers 204 to a verified delivery and 401 otherwise;
+// respond, given the delivery and every earlier one, overrides that.
 type webhookTestReceiver struct {
 	secret  string
-	respond func(n int, d receivedWebhook) int
+	respond func(d receivedWebhook, earlier []receivedWebhook) int
 	mu      sync.Mutex
 	got     []receivedWebhook
 }
@@ -89,16 +90,15 @@ func (rv *webhookTestReceiver) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	d.verified = verifyStandardWebhook(rv.secret, d.prefix, r.Header, body)
 	rv.mu.Lock()
-	rv.got = append(rv.got, d)
-	n := len(rv.got)
-	rv.mu.Unlock()
+	defer rv.mu.Unlock()
 	status := http.StatusUnauthorized
 	if d.verified == nil {
 		status = http.StatusNoContent
 	}
 	if rv.respond != nil {
-		status = rv.respond(n, d)
+		status = rv.respond(d, rv.got)
 	}
+	rv.got = append(rv.got, d)
 	w.WriteHeader(status)
 }
 
@@ -469,4 +469,382 @@ func TestWebhookPayloadsMatchContract(t *testing.T) {
 			}
 		}
 	})
+}
+
+// firedWebhookReport is the --json/--agent wire shape of a fire run.
+type firedWebhookReport struct {
+	OK         bool   `json:"ok"`
+	URL        string `json:"url"`
+	Format     string `json:"format"`
+	Passed     int    `json:"passed"`
+	Failed     int    `json:"failed"`
+	Deliveries []struct {
+		Check     string `json:"check"`
+		WebhookID string `json:"webhook_id"`
+		Events    []struct {
+			Name      string `json:"name"`
+			EventType string `json:"event_type"`
+			EventID   string `json:"event_id"`
+		} `json:"events"`
+		Expect    string `json:"expect"`
+		Status    int    `json:"status"`
+		LatencyMS *int64 `json:"latency_ms"`
+		Pass      bool   `json:"pass"`
+		Error     string `json:"error"`
+	} `json:"deliveries"`
+}
+
+func setupWebhookFire(t *testing.T) {
+	t.Helper()
+	isolateAPIConfig(t)
+	t.Setenv("STRADDLE_API_KEY", "straddle-test-api-key-never-sent")
+	t.Setenv(webhookSecretEnv, webhookTestSecret)
+}
+
+func runWebhookFire(t *testing.T, stdin string, args ...string) (firedWebhookReport, string, string, error) {
+	t.Helper()
+	stdout, stderr, err := runRootForAPITest(t, append([]string{"webhook", "fire"}, args...), stdin)
+	var report firedWebhookReport
+	if strings.TrimSpace(stdout) != "" {
+		if jerr := json.Unmarshal([]byte(stdout), &report); jerr != nil {
+			t.Fatalf("stdout is not a fire report: %v\n%s", jerr, stdout)
+		}
+	}
+	return report, stdout, stderr, err
+}
+
+func TestWebhookFireReportsEveryCheck(t *testing.T) {
+	setupWebhookFire(t)
+	rv, srv := newWebhookTestReceiver(t)
+	report, _, stderr, err := runWebhookFire(t, "", srv.URL, "--duplicate", "--invalid-signature", "--agent")
+	if err != nil {
+		t.Fatalf("fire: %v\nstderr: %s", err, stderr)
+	}
+	total := 2*len(webhookScenarios) + 1
+	if !report.OK || report.Passed != total || report.Failed != 0 || report.URL != srv.URL || report.Format != "standard" || len(report.Deliveries) != total {
+		t.Fatalf("report = %+v, want %d passing deliveries", report, total)
+	}
+	got := rv.deliveries()
+	if len(got) != total {
+		t.Fatalf("receiver got %d requests, want %d", len(got), total)
+	}
+	for n, d := range report.Deliveries {
+		wantCheck, wantStatus, scenario := "delivery", http.StatusNoContent, webhookScenarios[0]
+		switch {
+		case n == total-1:
+			wantCheck, wantStatus = "invalid_signature", http.StatusUnauthorized
+		case n%2 == 1:
+			wantCheck, scenario = "duplicate", webhookScenarios[n/2]
+		default:
+			scenario = webhookScenarios[n/2]
+		}
+		var sent struct {
+			EventID string `json:"event_id"`
+		}
+		_ = json.Unmarshal(got[n].body, &sent)
+		if d.Check != wantCheck || d.Status != wantStatus || !d.Pass || d.LatencyMS == nil || len(d.Events) != 1 ||
+			d.Events[0].Name != scenario.name() || d.Events[0].EventID != sent.EventID || d.WebhookID != got[n].header.Get("webhook-id") {
+			t.Errorf("delivery %d = %+v, want %s of %s answered %d", n, d, wantCheck, scenario.name(), wantStatus)
+		}
+		if got[n].header.Get("Authorization") != "" || got[n].header.Get("Straddle-Account-Id") != "" {
+			t.Errorf("delivery %d sent Straddle API credentials to the receiver", n)
+		}
+	}
+}
+
+func TestWebhookFireFailsWhenARedeliveryIsRejected(t *testing.T) {
+	setupWebhookFire(t)
+	rv, srv := newWebhookTestReceiver(t)
+	rv.respond = func(d receivedWebhook, earlier []receivedWebhook) int {
+		if slices.ContainsFunc(earlier, func(e receivedWebhook) bool { return e.header.Get("webhook-id") == d.header.Get("webhook-id") }) {
+			return http.StatusConflict
+		}
+		return http.StatusOK
+	}
+	report, _, _, err := runWebhookFire(t, "", srv.URL, "--event", "charge.paid", "--duplicate", "--json")
+	if ExitCode(err) != 1 {
+		t.Fatalf("exit code = %d (%v), want 1", ExitCode(err), err)
+	}
+	if report.OK || report.Passed != 1 || report.Failed != 1 || len(report.Deliveries) != 2 {
+		t.Fatalf("report = %+v, want the delivery to pass and its redelivery to fail", report)
+	}
+	first, again := report.Deliveries[0], report.Deliveries[1]
+	if !first.Pass || first.Status != http.StatusOK || again.Pass || again.Status != http.StatusConflict || !strings.Contains(again.Error, "redelivered") {
+		t.Fatalf("deliveries = %+v", report.Deliveries)
+	}
+}
+
+func TestWebhookFireJudgesTheTamperedSignature(t *testing.T) {
+	for _, tc := range []struct {
+		tamperedStatus int
+		wantPass       bool
+	}{
+		{http.StatusBadRequest, true},
+		{http.StatusUnauthorized, true},
+		{http.StatusForbidden, true},
+		{http.StatusOK, false},
+		{http.StatusInternalServerError, false},
+	} {
+		t.Run(strconv.Itoa(tc.tamperedStatus), func(t *testing.T) {
+			setupWebhookFire(t)
+			rv, srv := newWebhookTestReceiver(t)
+			rv.respond = func(d receivedWebhook, _ []receivedWebhook) int {
+				if d.verified != nil {
+					return tc.tamperedStatus
+				}
+				return http.StatusOK
+			}
+			report, _, _, err := runWebhookFire(t, "", srv.URL, "--event", "charge.paid", "--invalid-signature", "--json")
+			got := rv.deliveries()
+			if len(got) != 2 || len(report.Deliveries) != 2 {
+				t.Fatalf("receiver got %d requests, report %+v", len(got), report)
+			}
+			valid, tampered := report.Deliveries[0], report.Deliveries[1]
+			if got[1].verified == nil || tampered.Check != "invalid_signature" || tampered.Expect != "4xx" {
+				t.Fatalf("second request = %+v (verification error %v), want a tampered signature", tampered, got[1].verified)
+			}
+			if tampered.WebhookID == valid.WebhookID || tampered.Events[0].EventID == valid.Events[0].EventID {
+				t.Errorf("the tampered delivery must be a new message, not a redelivery")
+			}
+			if tampered.Status != tc.tamperedStatus || tampered.Pass != tc.wantPass || report.OK != tc.wantPass {
+				t.Errorf("tampered delivery = %+v, report ok %v; want pass %v", tampered, report.OK, tc.wantPass)
+			}
+			wantExit := 0
+			if !tc.wantPass {
+				wantExit = 1
+			}
+			if (err == nil) != tc.wantPass || (err != nil && ExitCode(err) != wantExit) {
+				t.Errorf("error = %v (exit %d), want exit %d", err, ExitCode(err), wantExit)
+			}
+		})
+	}
+}
+
+func TestWebhookFireReadsTheSigningSecret(t *testing.T) {
+	encodedKey := strings.TrimPrefix(webhookTestSecret, "whsec_")
+	otherSecret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("some other endpoint's key"))
+	for _, tc := range []struct {
+		name     string
+		env      string
+		stdin    string
+		args     []string
+		wantExit int
+	}{
+		{name: "env with whitespace", env: "  " + webhookTestSecret + "\n"},
+		{name: "env without the whsec_ prefix", env: encodedKey},
+		{name: "stdin with a trailing newline", stdin: webhookTestSecret + "\n", args: []string{"--secret-stdin"}},
+		{name: "stdin over env", env: otherSecret, stdin: webhookTestSecret, args: []string{"--secret-stdin"}},
+		{name: "missing", wantExit: 10},
+		{name: "not base64", env: webhookTestSecret + "!", wantExit: 10},
+		{name: "empty stdin", env: webhookTestSecret, args: []string{"--secret-stdin"}, wantExit: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupWebhookFire(t)
+			t.Setenv(webhookSecretEnv, tc.env)
+			rv, srv := newWebhookTestReceiver(t)
+			_, stdout, stderr, err := runWebhookFire(t, tc.stdin, append([]string{srv.URL, "--event", "paykey.review", "--json"}, tc.args...)...)
+			got := rv.deliveries()
+			if tc.wantExit != 0 {
+				if ExitCode(err) != tc.wantExit || len(got) != 0 {
+					t.Fatalf("exit %d (%v) after %d requests, want exit %d before any request", ExitCode(err), err, len(got), tc.wantExit)
+				}
+				if strings.Contains(err.Error()+stdout+stderr, encodedKey) {
+					t.Fatalf("output leaks the secret: %v", err)
+				}
+				return
+			}
+			if err != nil || len(got) != 1 || got[0].verified != nil {
+				t.Fatalf("fire: %v; receiver got %d requests, verification %v", err, len(got), got)
+			}
+		})
+	}
+}
+
+func TestWebhookFireNeverPrintsTheSecretOrSignatures(t *testing.T) {
+	encodedKey := strings.TrimPrefix(webhookTestSecret, "whsec_")
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		terminal bool
+	}{
+		{name: "json", args: []string{"--json"}},
+		{name: "agent", args: []string{"--agent"}},
+		{name: "human", terminal: true},
+		{name: "dry run agent", args: []string{"--dry-run", "--agent"}},
+		{name: "dry run human", args: []string{"--dry-run"}, terminal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupWebhookFire(t)
+			previous := isTerminalOverride
+			isTerminalOverride = &tc.terminal
+			t.Cleanup(func() { isTerminalOverride = previous })
+			rv, srv := newWebhookTestReceiver(t)
+			rv.respond = func(receivedWebhook, []receivedWebhook) int { return http.StatusOK }
+			stdout, stderr, err := runRootForAPITest(t, append([]string{"webhook", "fire", srv.URL, "--duplicate", "--invalid-signature"}, tc.args...), "")
+			printed := stdout + stderr
+			if err != nil {
+				printed += err.Error()
+			}
+			if strings.TrimSpace(printed) == "" {
+				t.Fatal("fire printed nothing")
+			}
+			if strings.Contains(printed, encodedKey) {
+				t.Fatal("output contains the signing secret")
+			}
+			for _, d := range rv.deliveries() {
+				for _, signature := range strings.Fields(d.header.Get("webhook-signature")) {
+					if _, value, _ := strings.Cut(signature, ","); strings.Contains(printed, value) {
+						t.Fatalf("output contains a signature sent to the receiver")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestWebhookFireHumanSummary(t *testing.T) {
+	setupWebhookFire(t)
+	terminal := true
+	previous := isTerminalOverride
+	isTerminalOverride = &terminal
+	t.Cleanup(func() { isTerminalOverride = previous })
+	rv, srv := newWebhookTestReceiver(t)
+	rv.respond = func(receivedWebhook, []receivedWebhook) int { return http.StatusOK }
+	stdout, _, err := runRootForAPITest(t, []string{"webhook", "fire", srv.URL, "--event", "charge.paid", "--invalid-signature"}, "")
+	if ExitCode(err) != 1 {
+		t.Fatalf("exit code = %d (%v), want 1", ExitCode(err), err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	want := []*regexp.Regexp{
+		regexp.MustCompile(`^POST ` + regexp.QuoteMeta(srv.URL) + ` \(standard: webhook-id, webhook-timestamp, webhook-signature\)$`),
+		regexp.MustCompile(`^PASS\s+delivery\s+charge\.paid\s+200\s+\d+ms\s*$`),
+		regexp.MustCompile(`^FAIL\s+invalid_signature\s+charge\.paid\s+200\s+\d+ms\s+receiver accepted a tampered signature`),
+		regexp.MustCompile(`^1 of 2 checks passed$`),
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("human output:\n%s", stdout)
+	}
+	for i, pattern := range want {
+		if !pattern.MatchString(lines[i]) {
+			t.Errorf("line %d = %q, want %s", i, lines[i], pattern)
+		}
+	}
+}
+
+func TestWebhookFireRejectsInvalidInputBeforeSending(t *testing.T) {
+	setupWebhookFire(t)
+	rv, srv := newWebhookTestReceiver(t)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "plaintext http to a remote host", args: []string{"http://example.com/webhooks"}},
+		{name: "plaintext http to a private address", args: []string{"http://192.168.1.10:3000/webhooks"}},
+		{name: "not http", args: []string{"ftp://localhost/webhooks"}},
+		{name: "no scheme", args: []string{"localhost:3000/webhooks"}},
+		{name: "no host", args: []string{"https://"}},
+		{name: "unknown event", args: []string{srv.URL, "--event", "charge.failed"}},
+		{name: "no events", args: []string{srv.URL, "--event", ""}},
+		{name: "unknown format", args: []string{srv.URL, "--format", "batch"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, err := runWebhookFire(t, "", append(tc.args, "--timeout", "1s")...)
+			if ExitCode(err) != 2 {
+				t.Fatalf("exit code = %d (%v), want 2", ExitCode(err), err)
+			}
+		})
+	}
+	if n := len(rv.deliveries()); n != 0 {
+		t.Fatalf("receiver got %d requests from rejected runs", n)
+	}
+
+	localhost := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1)
+	if _, _, _, err := runWebhookFire(t, "", localhost, "--event", "charge.paid", "--json"); err != nil || len(rv.deliveries()) != 1 {
+		t.Fatalf("plaintext http to localhost: %v", err)
+	}
+}
+
+func TestWebhookFireDoesNotFollowRedirects(t *testing.T) {
+	setupWebhookFire(t)
+	final, finalSrv := newWebhookTestReceiver(t)
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, finalSrv.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirect.Close)
+	report, _, _, err := runWebhookFire(t, "", redirect.URL, "--event", "charge.paid", "--invalid-signature", "--json")
+	if ExitCode(err) != 1 {
+		t.Fatalf("exit code = %d (%v), want 1", ExitCode(err), err)
+	}
+	if n := len(final.deliveries()); n != 0 {
+		t.Fatalf("the redirect target got %d requests", n)
+	}
+	if report.Failed != 2 || len(report.Deliveries) != 2 {
+		t.Fatalf("report = %+v, want both deliveries failed", report)
+	}
+	for _, d := range report.Deliveries {
+		if d.Pass || d.Status != http.StatusTemporaryRedirect || !strings.Contains(d.Error, "redirect not followed") {
+			t.Errorf("delivery = %+v, want a failed 307", d)
+		}
+	}
+}
+
+func TestWebhookFireHonorsTimeout(t *testing.T) {
+	setupWebhookFire(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(slow.Close)
+	start := time.Now()
+	report, _, _, err := runWebhookFire(t, "", slow.URL, "--event", "charge.paid", "--timeout", "100ms", "--json")
+	if ExitCode(err) != 1 || time.Since(start) > 3*time.Second {
+		t.Fatalf("exit code = %d (%v) after %s, want 1 within the timeout", ExitCode(err), err, time.Since(start))
+	}
+	if len(report.Deliveries) != 1 || report.Deliveries[0].Pass || report.Deliveries[0].Status != 0 || !strings.Contains(report.Deliveries[0].Error, "Timeout") {
+		t.Fatalf("report = %+v, want a timed-out delivery", report)
+	}
+}
+
+func TestWebhookFireDryRunSendsNothing(t *testing.T) {
+	setupWebhookFire(t)
+	rv, srv := newWebhookTestReceiver(t)
+	stdout, stderr, err := runRootForAPITest(t, []string{"webhook", "fire", srv.URL, "--format", "fifo", "--duplicate", "--invalid-signature", "--dry-run", "--agent"}, "")
+	if err != nil {
+		t.Fatalf("dry run: %v\nstderr: %s", err, stderr)
+	}
+	if n := len(rv.deliveries()); n != 0 {
+		t.Fatalf("dry run sent %d requests", n)
+	}
+	var plan struct {
+		DryRun     bool     `json:"dry_run"`
+		URL        string   `json:"url"`
+		Format     string   `json:"format"`
+		Headers    []string `json:"headers"`
+		Deliveries []struct {
+			Check     string `json:"check"`
+			WebhookID string `json:"webhook_id"`
+			Body      struct {
+				Data []json.RawMessage `json:"data"`
+			} `json:"body"`
+		} `json:"deliveries"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &plan); err != nil {
+		t.Fatalf("dry run output is not JSON: %v\n%s", err, stdout)
+	}
+	checks := make([]string, len(plan.Deliveries))
+	for i, d := range plan.Deliveries {
+		checks[i] = d.Check
+	}
+	if !plan.DryRun || plan.URL != srv.URL || plan.Format != "fifo" ||
+		!slices.Equal(plan.Headers, []string{"svix-id", "svix-timestamp", "svix-signature"}) ||
+		!slices.Equal(checks, []string{"delivery", "duplicate", "invalid_signature"}) ||
+		len(plan.Deliveries[0].Body.Data) != len(webhookScenarios) || plan.Deliveries[0].WebhookID != plan.Deliveries[1].WebhookID {
+		t.Fatalf("dry run plan = %+v", plan)
+	}
+	if !strings.Contains(stderr, "svix-signature: v1,****") || !strings.Contains(stderr, "dry run - no request sent") {
+		t.Fatalf("dry run stderr:\n%s", stderr)
+	}
 }
