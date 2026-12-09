@@ -352,6 +352,8 @@ func (c webhookCheck) judge(status int) (bool, string) {
 		return true, ""
 	case redirect:
 		return false, "redirect not followed; Straddle counts a 3xx as a failed delivery"
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return false, fmt.Sprintf("want 2xx, got %d; check that the receiver verifies with this endpoint's signing secret", status)
 	case c == checkDuplicate:
 		return false, fmt.Sprintf("want 2xx for a redelivered message, got %d; handle redeliveries idempotently", status)
 	}
@@ -365,13 +367,14 @@ type webhookEventRef struct {
 	EventID   string `json:"event_id"`
 }
 
-// webhookDelivery is one planned POST. Field order is the output contract.
+// webhookDelivery is one planned POST. Its body appears only in --dry-run
+// output, which previews it.
 type webhookDelivery struct {
 	Check     webhookCheck      `json:"check"`
 	WebhookID string            `json:"webhook_id"`
 	Events    []webhookEventRef `json:"events"`
 	Expect    string            `json:"expect"`
-	Body      json.RawMessage   `json:"body"`
+	body      []byte            // the exact bytes signed and sent
 }
 
 // planWebhookDeliveries builds every request a run sends, in order: each
@@ -391,7 +394,7 @@ func planWebhookDeliveries(format webhookFormat, scenarios []webhookScenario, du
 		if err != nil {
 			return err
 		}
-		plan = append(plan, webhookDelivery{Check: check, WebhookID: newWebhookMessageID(), Events: refs, Expect: check.expect(), Body: body})
+		plan = append(plan, webhookDelivery{Check: check, WebhookID: newWebhookMessageID(), Events: refs, Expect: check.expect(), body: body})
 		if duplicate && check == checkDelivery {
 			redelivery := plan[len(plan)-1]
 			redelivery.Check = checkDuplicate
@@ -496,7 +499,7 @@ type webhookSender struct {
 // signs each retry, and judges the receiver's status.
 func (s *webhookSender) send(ctx context.Context, d webhookDelivery) webhookOutcome {
 	outcome := webhookOutcome{webhookDelivery: d}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(d.Body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(d.body))
 	if err != nil {
 		outcome.Error = err.Error()
 		return outcome
@@ -506,7 +509,7 @@ func (s *webhookSender) send(ctx context.Context, d webhookDelivery) webhookOutc
 	req.Header.Set("User-Agent", client.UserAgent(Version(), "webhook"))
 	req.Header.Set(s.format.idHeader, d.WebhookID)
 	req.Header.Set(s.format.timestampHeader, strconv.FormatInt(timestamp, 10))
-	req.Header.Set(s.format.signatureHeader, signWebhook(s.key, d.WebhookID, timestamp, d.Body, d.Check == checkInvalidSignature))
+	req.Header.Set(s.format.signatureHeader, signWebhook(s.key, d.WebhookID, timestamp, d.body, d.Check == checkInvalidSignature))
 	start := time.Now()
 	resp, err := s.http.Do(req)
 	if err != nil {
@@ -522,7 +525,7 @@ func (s *webhookSender) send(ctx context.Context, d webhookDelivery) webhookOutc
 	return outcome
 }
 
-// webhookFireReport is the result of one run. Field order is the contract.
+// webhookFireReport is the result of one run, as --json and --agent print it.
 type webhookFireReport struct {
 	OK         bool             `json:"ok"`
 	URL        string           `json:"url"`
@@ -679,7 +682,11 @@ func printWebhookReport(w io.Writer, format webhookFormat, report webhookFireRep
 		if o.Status != 0 {
 			status = strconv.Itoa(o.Status)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%dms\t%s\n", verdict, o.Check, strings.Join(names, ","), status, o.LatencyMS, o.Error)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%dms", verdict, o.Check, strings.Join(names, ","), status, o.LatencyMS)
+		if o.Error != "" {
+			fmt.Fprintf(tw, "\t%s", o.Error)
+		}
+		fmt.Fprintln(tw)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -691,10 +698,16 @@ func printWebhookReport(w io.Writer, format webhookFormat, report webhookFireRep
 // printWebhookDryRun describes the requests fire would send without sending
 // any. Signatures depend on the send time and are shown only as a mask.
 func printWebhookDryRun(cmd *cobra.Command, flags *rootFlags, asJSON bool, target string, format webhookFormat, plan []webhookDelivery) error {
+	type plannedDelivery struct {
+		webhookDelivery
+		Body json.RawMessage `json:"body"`
+	}
+	planned := make([]plannedDelivery, len(plan))
 	warn := cmd.ErrOrStderr()
-	for _, d := range plan {
+	for i, d := range plan {
+		planned[i] = plannedDelivery{webhookDelivery: d, Body: d.body}
 		fmt.Fprintf(warn, "POST %s (%s, expect %s)\n  %s: %s\n  %s: <unix time at send>\n  %s: v1,****\n  %s\n",
-			target, d.Check, d.Expect, format.idHeader, d.WebhookID, format.timestampHeader, format.signatureHeader, d.Body)
+			target, d.Check, d.Expect, format.idHeader, d.WebhookID, format.timestampHeader, format.signatureHeader, d.body)
 	}
 	fmt.Fprintf(warn, "\n(dry run - no request sent)\n")
 	if !asJSON {
@@ -705,6 +718,6 @@ func printWebhookDryRun(cmd *cobra.Command, flags *rootFlags, asJSON bool, targe
 		URL        string            `json:"url"`
 		Format     string            `json:"format"`
 		Headers    []string          `json:"headers"`
-		Deliveries []webhookDelivery `json:"deliveries"`
-	}{true, target, format.name, format.headers(), plan}, flags)
+		Deliveries []plannedDelivery `json:"deliveries"`
+	}{true, target, format.name, format.headers(), planned}, flags)
 }
