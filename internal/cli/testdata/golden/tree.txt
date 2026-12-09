@@ -916,6 +916,9 @@ command straddle review-queue
   --type type=string default="all" usage="Which items to show: all, customers, paykeys"
 command straddle sandbox
   --help type=bool default="false" usage="help for sandbox"
+command straddle sandbox seed
+  --help type=bool default="false" usage="help for seed"
+  --seed-key type=string default="default" usage="Key that names this fixture set; re-running with the same key reuses its fixtures"
 command straddle search
   --db type=string default="" usage="Database path (default: ~/.local/share/straddle/data.db)"
   --help type=bool default="false" usage="help for search"
