@@ -37,7 +37,6 @@ func TestListAccountCapabilityRequestsIncludesDispatchedPaymentCapabilitiesAndEx
 	defer s.Close()
 
 	const acctA = "acct-a"
-	const acctB = "acct-b"
 
 	seed := []struct {
 		resourceType string
