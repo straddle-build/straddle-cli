@@ -1552,10 +1552,13 @@ func (s *Store) UpsertAccounts(data json.RawMessage) error {
 // Splitting this out lets UpsertBatch dispatch typed inserts per item without
 // opening a per-item transaction.
 func (s *Store) upsertCapabilityRequestsTx(tx *sql.Tx, id string, obj map[string]any, data json.RawMessage) error {
-	// Dependent-synced under accounts: items carry parent_id (the owning
-	// account), not accounts_id. Fall back so the NOT NULL FK is satisfied and
-	// the row lands in the typed table, not only the generic resources table.
+	// Live API responses carry account_id (singular) while dependent sync
+	// injects parent_id; fall back to both so the NOT NULL accounts_id column
+	// is satisfied for both sync and write-through cache.
 	accountsID := lookupFieldValue(obj, "accounts_id")
+	if accountsID == nil {
+		accountsID = lookupFieldValue(obj, "account_id")
+	}
 	if accountsID == nil {
 		accountsID = lookupFieldValue(obj, "parent_id")
 	}
