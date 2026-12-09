@@ -1276,14 +1276,14 @@ func syncDependentResource(c interface {
 	} else {
 		parentIDs, err = db.ListIDs(dep.ParentTable)
 	}
-	if err != nil || len(parentIDs) == 0 {
-		if len(parentIDs) == 0 {
-			if humanFriendly {
-				fmt.Fprintf(os.Stderr, "  %s: skipping (parent table %s is empty, sync it first)\n", dep.Name, dep.ParentTable)
-			}
-			return syncResult{Resource: dep.Name, Duration: time.Since(started)}
-		}
+	if err != nil {
 		return syncResult{Resource: dep.Name, Err: fmt.Errorf("querying parent table %s: %w", dep.ParentTable, err), Duration: time.Since(started)}
+	}
+	if len(parentIDs) == 0 {
+		if humanFriendly {
+			fmt.Fprintf(os.Stderr, "  %s: skipping (parent table %s is empty, sync it first)\n", dep.Name, dep.ParentTable)
+		}
+		return syncResult{Resource: dep.Name, Duration: time.Since(started)}
 	}
 
 	if humanFriendly {

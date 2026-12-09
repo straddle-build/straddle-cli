@@ -4,11 +4,16 @@ package cli
 
 import (
 	"bytes"
+	"database/sql"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/straddle-build/straddle-cli/internal/store"
 )
 
 // depTestServer builds an httptest server for the dependent-resource error
@@ -209,5 +214,119 @@ func TestSyncDependentPartialHardErrorStaysSuccess(t *testing.T) {
 	}
 	if !bytes.Contains(res.stdout, []byte(`"event":"sync_error"`)) {
 		t.Errorf("stdout should still contain a per-parent sync_error for the failed parent\nstdout: %s", res.stdout)
+	}
+}
+
+func TestSyncDependentParentQueryError(t *testing.T) {
+	cases := []struct {
+		name       string
+		dep        dependentResourceDef
+		closeDB    bool
+		wantErr    bool
+		wantErrSub string
+	}{
+		{
+			name: "list_ids_closed_db_returns_error",
+			dep: dependentResourceDef{
+				Name:          "capability_requests",
+				ParentTable:   "accounts",
+				ParentIDParam: "account_id",
+				PathTemplate:  "/v1/accounts/{account_id}/capability_requests",
+			},
+			closeDB:    true,
+			wantErr:    true,
+			wantErrSub: "querying parent table accounts",
+		},
+		{
+			name: "list_field_closed_db_returns_error",
+			dep: dependentResourceDef{
+				Name:          "capability_requests",
+				ParentTable:   "accounts",
+				ParentIDParam: "account_id",
+				PathTemplate:  "/v1/accounts/{account_id}/capability_requests",
+				KeyField:      "external_id",
+			},
+			closeDB:    true,
+			wantErr:    true,
+			wantErrSub: "querying parent table accounts",
+		},
+		{
+			name: "list_field_invalid_field_returns_error",
+			dep: dependentResourceDef{
+				Name:          "capability_requests",
+				ParentTable:   "accounts",
+				ParentIDParam: "account_id",
+				PathTemplate:  "/v1/accounts/{account_id}/capability_requests",
+				KeyField:      "bad-field!",
+			},
+			closeDB:    false,
+			wantErr:    true,
+			wantErrSub: "querying parent table accounts",
+		},
+		{
+			name: "empty_parent_table_skips_cleanly",
+			dep: dependentResourceDef{
+				Name:          "capability_requests",
+				ParentTable:   "accounts",
+				ParentIDParam: "account_id",
+				PathTemplate:  "/v1/accounts/{account_id}/capability_requests",
+			},
+			closeDB: false,
+			wantErr: false,
+		},
+		{
+			name: "empty_parent_table_list_field_skips_cleanly",
+			dep: dependentResourceDef{
+				Name:          "capability_requests",
+				ParentTable:   "accounts",
+				ParentIDParam: "account_id",
+				PathTemplate:  "/v1/accounts/{account_id}/capability_requests",
+				KeyField:      "external_id",
+			},
+			closeDB: false,
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "data.db")
+			db, err := store.Open(dbPath, testStoreScope(t))
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			if tc.closeDB {
+				if err := db.Close(); err != nil {
+					t.Fatalf("close store: %v", err)
+				}
+			} else {
+				t.Cleanup(func() { _ = db.Close() })
+			}
+
+			res := syncDependentResource(stubConcurrentSyncGetter{}, db, tc.dep, "", false, 1, false, nil, io.Discard)
+
+			if res.Resource != tc.dep.Name {
+				t.Errorf("Resource = %q, want %q", res.Resource, tc.dep.Name)
+			}
+			if res.Warn != nil {
+				t.Errorf("Warn = %v, want nil", res.Warn)
+			}
+			if res.Count != 0 {
+				t.Errorf("Count = %d, want 0", res.Count)
+			}
+			if tc.wantErr {
+				if res.Err == nil {
+					t.Fatalf("Err = nil, want error containing %q", tc.wantErrSub)
+				}
+				if !strings.Contains(res.Err.Error(), tc.wantErrSub) {
+					t.Errorf("Err = %q, want substring %q", res.Err.Error(), tc.wantErrSub)
+				}
+				if tc.closeDB && !errors.Is(res.Err, sql.ErrConnDone) && !strings.Contains(res.Err.Error(), "database is closed") {
+					t.Errorf("Err = %q, want underlying closed-DB error", res.Err.Error())
+				}
+			} else if res.Err != nil {
+				t.Errorf("Err = %v, want nil for empty parent table", res.Err)
+			}
+		})
 	}
 }
