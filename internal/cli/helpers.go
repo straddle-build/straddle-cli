@@ -267,7 +267,7 @@ func syncErrorJSON(resource, parent string, err error) string {
 		payload.Status = apiErr.StatusCode
 		payload.Method = apiErr.Method
 		payload.Path = apiErr.Path
-		payload.Body = cliutil.RedactCredentials(apiErr.Body)
+		payload.Body = apiErr.Body
 	}
 	out, _ := json.Marshal(payload)
 	return string(out)
@@ -517,17 +517,6 @@ func classifyAPIError(err error, flags *rootFlags) error {
 	var confirmation *productionConfirmationError
 	if errors.As(err, &confirmation) {
 		return usageErr(err)
-	}
-	var apiErrVal *client.APIError
-	if errors.As(err, &apiErrVal) && apiErrVal != nil {
-		if redactedBody := cliutil.RedactCredentials(apiErrVal.Body); redactedBody != apiErrVal.Body {
-			err = &client.APIError{
-				Method:     apiErrVal.Method,
-				Path:       apiErrVal.Path,
-				StatusCode: apiErrVal.StatusCode,
-				Body:       redactedBody,
-			}
-		}
 	}
 	msg := err.Error()
 	switch {

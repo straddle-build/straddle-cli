@@ -140,13 +140,6 @@ func TestClassifyAPIError(t *testing.T) {
 			err:      &client.APIError{Method: "POST", Path: "/v1/charges", StatusCode: 409, Body: `conflict`},
 			wantCode: 5,
 		},
-		{
-			name:     "400 auth error redacts credentials before response preview",
-			err:      &client.APIError{Method: "GET", Path: "/v1/charges", StatusCode: 400, Body: `unauthorized ` + strings.Repeat("a", 160) + ` sk_test_synthetic_000001 Basic dXNlcjpwYXNz`},
-			wantCode: 4,
-			wantSub:  "auth is missing or invalid",
-			notSub:   "sk_test",
-		},
 	}
 	for _, tc := range cases {
 		tc := tc

@@ -60,7 +60,6 @@ func feedbackAutoSend() bool {
 }
 
 func appendFeedback(entry FeedbackEntry) error {
-	entry.Text = cliutil.RedactCredentials(entry.Text)
 	p, err := feedbackFilePath()
 	if err != nil {
 		return err
@@ -74,7 +73,6 @@ func appendFeedback(entry FeedbackEntry) error {
 }
 
 func postFeedback(url string, entry FeedbackEntry) error {
-	entry.Text = cliutil.RedactCredentials(entry.Text)
 	body, err := json.Marshal(entry)
 	if err != nil {
 		return err

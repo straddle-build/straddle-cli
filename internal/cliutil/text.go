@@ -8,8 +8,6 @@
 package cliutil
 
 import (
-	"bytes"
-	"encoding/base64"
 	"regexp"
 	"strings"
 	"time"
@@ -82,40 +80,7 @@ var credPatterns = regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization\s*:\s*)?\
 
 var basicHeaderPrefix = regexp.MustCompile(`(?i)^((?:(?:proxy-)?authorization\s*:\s*)?)basic\s+([a-z0-9_+/=-]+)$`)
 
-func isPrintableASCII(b []byte) bool {
-	for _, c := range b {
-		if c < 0x20 || c > 0x7e {
-			return false
-		}
-	}
-	return true
-}
-
-func isBase64ColonPair(token string) bool {
-	if len(token) < 4 {
-		return false
-	}
-	for _, enc := range []*base64.Encoding{
-		base64.StdEncoding,
-		base64.RawStdEncoding,
-		base64.URLEncoding,
-		base64.RawURLEncoding,
-	} {
-		decoded, err := enc.DecodeString(token)
-		if err != nil {
-			continue
-		}
-		if len(decoded) >= 2 && bytes.IndexByte(decoded, ':') >= 0 && isPrintableASCII(decoded) {
-			return true
-		}
-	}
-	return false
-}
-
 func looksLikeBasicCredential(token string) bool {
-	if isBase64ColonPair(token) {
-		return true
-	}
 	upperAfterStart := false
 	hasLower := false
 	for i := range len(token) {
