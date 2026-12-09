@@ -134,3 +134,102 @@ func TestExecuteSurfaceUnmaskReplayDoesNotHitDisk(t *testing.T) {
 		t.Fatalf("unmask response persisted to HTTP cache; body=%s", body)
 	}
 }
+
+func TestAPIPassthroughGETDoesNotCacheOrReplay(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+	}{
+		{name: "unmask path", path: "/v1/charges/ch_1/unmask"},
+		{name: "unmasked path", path: "/v1/customers/cust_1/unmasked"},
+		{name: "reveal path", path: "/v1/paykeys/pk_1/reveal"},
+		{name: "ordinary path", path: "/v1/charges/ch_1"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			isolateAPIConfig(t)
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+
+			hits := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":{"id":"x","ssn":"123-45-6789"},"meta":{},"response_type":"object"}`))
+			}))
+			defer server.Close()
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			args := []string{"--json", "api", "get", tc.path}
+			for i := range 2 {
+				stdout, _, err := runRootForAPITest(t, args, "")
+				if err != nil {
+					t.Fatalf("api get run %d: %v", i+1, err)
+				}
+				if !strings.Contains(stdout, "123-45-6789") {
+					t.Fatalf("run %d missing response body: %s", i+1, stdout)
+				}
+			}
+			if hits != 2 {
+				t.Fatalf("server hits = %d, want 2 (raw api get must not replay cache)", hits)
+			}
+			if files := httpCacheFiles(t); len(files) > 0 {
+				body, _ := os.ReadFile(files[0])
+				t.Fatalf("raw api get wrote HTTP cache file %s: %s", files[0], body)
+			}
+		})
+	}
+}
+
+func TestAPIPassthroughGETIgnoresPreSeededCacheWhileTypedGETStillCaches(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	isolateAPIConfig(t)
+	t.Setenv("STRADDLE_API_KEY", "test_key")
+
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "application/json")
+		if hits == 1 {
+			_, _ = w.Write([]byte(`{"data":{"id":"ch_1","status":"first"},"meta":{},"response_type":"object"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"id":"ch_1","status":"fresh"},"meta":{},"response_type":"object"}`))
+	}))
+	defer server.Close()
+	t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+	typedArgs := []string{"--json", "--data-source", "live", "charges", "get", "ch_1"}
+	firstTyped, _, err := runRootForAPITest(t, typedArgs, "")
+	if err != nil {
+		t.Fatalf("first typed charges get: %v", err)
+	}
+	if !strings.Contains(firstTyped, "first") {
+		t.Fatalf("first typed stdout = %s, want first", firstTyped)
+	}
+	if files := httpCacheFiles(t); len(files) == 0 {
+		t.Fatal("typed non-sensitive GET did not write HTTP cache file")
+	}
+
+	secondTyped, _, err := runRootForAPITest(t, typedArgs, "")
+	if err != nil {
+		t.Fatalf("second typed charges get: %v", err)
+	}
+	if !strings.Contains(secondTyped, "first") || hits != 1 {
+		t.Fatalf("typed GET did not replay cache: hits=%d stdout=%s", hits, secondTyped)
+	}
+
+	rawOut, _, err := runRootForAPITest(t, []string{"--json", "api", "get", "/v1/charges/ch_1"}, "")
+	if err != nil {
+		t.Fatalf("raw api get: %v", err)
+	}
+	if hits != 2 {
+		t.Fatalf("hits = %d, want 2 (raw api get replayed pre-seeded cache)", hits)
+	}
+	if !strings.Contains(rawOut, "fresh") {
+		t.Fatalf("raw api get stdout = %s, want fresh response from server", rawOut)
+	}
+}
