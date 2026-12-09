@@ -3,6 +3,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -69,8 +70,12 @@ func Load(configPath string) (*Config, error) {
 	}
 	cfg.Path = path
 
-	// Try to load config file
+	// Load config file; tolerate only an absent file so a fresh install
+	// bootstraps with defaults without hiding real read failures.
 	data, err := os.ReadFile(path) //nolint:gosec // user-supplied local config path is the feature
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("reading config %s: %w", path, err)
+	}
 	if err == nil {
 		if err := toml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("parsing config %s: %w", path, err)
