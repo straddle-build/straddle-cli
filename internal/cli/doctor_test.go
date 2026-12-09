@@ -538,8 +538,8 @@ func TestDoctorReachabilityProbeBypassesCache(t *testing.T) {
 
 // TestDoctorReportsUnreachableWhenEndpointDownWithWarmCache is the
 // false-positive regression: the on-disk response cache for "/" is warmed
-// by a prior request (e.g. `straddle api GET /`), the endpoint is then
-// killed, and doctor must report "unreachable" — not "reachable" from the
+// by the default client. The endpoint is then stopped, and doctor must
+// report "unreachable" rather than reporting "reachable" from the
 // cached body. Before the fix, doctor's probe was served from the cache and
 // reported "reachable" while the endpoint refused connections.
 func TestDoctorReportsUnreachableWhenEndpointDownWithWarmCache(t *testing.T) {

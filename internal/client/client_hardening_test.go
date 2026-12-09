@@ -415,6 +415,31 @@ func TestClient_RetiresLegacyCacheAndVersionsDirectory(t *testing.T) {
 		}
 	})
 
+	t.Run("first POST retires legacy cache files", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		root := filepath.Join(home, ".cache", "straddle", "http")
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacy := filepath.Join(root, "deadbeef01020304.json")
+		if err := os.WriteFile(legacy, []byte(`{"old":true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer server.Close()
+		c := New(&config.Config{BaseURL: server.URL}, time.Second, 0)
+		if _, _, err := c.Post("/v1/charges", nil); err != nil {
+			t.Fatalf("Post: %v", err)
+		}
+		if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy cache file to be gone after POST, stat returned %v", err)
+		}
+	})
+
 	t.Run("NoCache GET retires legacy cache files without writing v2 files", func(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
