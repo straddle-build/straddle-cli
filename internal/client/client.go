@@ -212,8 +212,9 @@ func (c *Client) cacheKey(path string, params map[string]string, headers map[str
 	key := path
 	key += "|base_url=" + c.BaseURL
 	if c.Config != nil {
-		key += "|auth_source=" + c.Config.AuthSource
-		if authHeader := c.Config.AuthHeader(); authHeader != "" {
+		authHeader, authSource := c.Config.ResolveAuth()
+		key += "|auth_source=" + authSource
+		if authHeader != "" {
 			authHash := sha256.Sum256([]byte(authHeader))
 			key += "|auth=" + hex.EncodeToString(authHash[:8])
 		}
@@ -884,7 +885,8 @@ func (c *Client) authHeader() (string, error) {
 	if c.Config == nil {
 		return "", nil
 	}
-	return c.Config.AuthHeader(), nil
+	header, _ := c.Config.ResolveAuth()
+	return header, nil
 }
 
 // binaryResponseEnvelope wraps a non-textual success body so it survives the
