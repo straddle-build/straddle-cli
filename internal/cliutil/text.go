@@ -116,7 +116,6 @@ func looksLikeBasicCredential(token string) bool {
 	if isBase64ColonPair(token) {
 		return true
 	}
-	upperCount := 0
 	upperAfterStart := false
 	hasLower := false
 	for i := range len(token) {
@@ -127,7 +126,6 @@ func looksLikeBasicCredential(token string) bool {
 		case c == '+' || c == '/' || c == '=' || c == '_' || c == '-':
 			return true
 		case c >= 'A' && c <= 'Z':
-			upperCount++
 			if i > 0 {
 				upperAfterStart = true
 			}
@@ -137,7 +135,7 @@ func looksLikeBasicCredential(token string) bool {
 	}
 	// Reject plain English words ("auth", "Auth") and all-caps acronyms ("AUTH", "HTTP")
 	// while catching mixed-case base64 tokens.
-	return hasLower && (upperCount >= 2 || upperAfterStart)
+	return hasLower && upperAfterStart
 }
 
 // RedactCredentials strips credential-shaped strings from s without
