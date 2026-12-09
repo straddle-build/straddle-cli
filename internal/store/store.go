@@ -43,7 +43,7 @@ func IsUUID(s string) bool {
 // shape — adding columns, dropping indexes, changing FTS5 tokenizers —
 // so an older binary refuses to open a newer database rather than silently
 // producing wrong results against a schema it cannot read.
-const StoreSchemaVersion = 3
+const StoreSchemaVersion = 4
 
 const resourcesFTSCreateSQL = `CREATE VIRTUAL TABLE IF NOT EXISTS resources_fts USING fts5(
 	id, resource_type, content, tokenize='porter unicode61'
@@ -809,6 +809,11 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := migrateScopeColumns(ctx, conn); err != nil {
 			return fmt.Errorf("migrating local store scope: %w", err)
 		}
+		if current < 4 {
+			if err := migrateMisroutedCapabilityRequests(ctx, conn); err != nil {
+				return fmt.Errorf("migrating misrouted capability requests: %w", err)
+			}
+		}
 		// Stamp the schema version. On a fresh DB this writes the current
 		// StoreSchemaVersion; on an already-stamped DB this is a no-op
 		// write of the same value.
@@ -1025,18 +1030,185 @@ func migrateScopeColumns(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 	for _, r := range indexed {
-		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO resources_fts (rowid, scope_environment, scope_account, id, resource_type, content) VALUES (?, ?, ?, ?, ?, ?)`,
-			scopedFTSRowID(r.scope, r.resourceType, r.id), r.scope.Environment, r.scope.Account, r.id, r.resourceType, r.data,
-		); err != nil {
+		if err := indexScopedResource(ctx, conn, r.scope, r.resourceType, r.id, r.data); err != nil {
 			return fmt.Errorf("rebuilding resources_fts: %w", err)
 		}
 	}
 	return nil
 }
 
-// scopedFTSRowID keys the FTS row by scope as well as resource, so the same
-// resource ID in two scopes never shares (and never deletes) an FTS row.
+const (
+	misroutedCapabilityHead = `CASE
+		WHEN NOT json_valid(data) THEN 0
+		ELSE (CASE WHEN json_type(data, '$.type') IS NULL THEN data ->> '$.Type' ELSE data ->> '$.type' END) = `
+	misroutedCapabilityTail = `
+			AND json_type(data, '$.paykey') IS NULL
+			AND json_type(data, '$.amount') IS NULL
+			AND json_type(data, '$.payment_date') IS NULL
+	END`
+	misroutedResourcesPredicate = misroutedCapabilityHead + `resource_type` + misroutedCapabilityTail
+	misroutedChargesPredicate   = misroutedCapabilityHead + `'charges'` + misroutedCapabilityTail
+	misroutedPayoutsPredicate   = misroutedCapabilityHead + `'payouts'` + misroutedCapabilityTail
+)
+
+func deleteFTSRows(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, scope Scope, resourceType, id string) error {
+	_, err := q.ExecContext(ctx, `DELETE FROM resources_fts WHERE rowid IN (
+		SELECT rowid FROM resources_fts WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?
+	)`, scope.Environment, scope.Account, resourceType, id)
+	return err
+}
+
+// migrateMisroutedCapabilityRequests repairs pre-upgrade databases where sync's
+// removed discriminator dispatcher wrote type=charges/payouts capability
+// requests into the charges and payouts payment tables.
+func migrateMisroutedCapabilityRequests(ctx context.Context, conn *sql.Conn) error {
+	// Restore missing generic projections first so typed-only requests take
+	// exactly the same winner selection and indexing path as other requests.
+	const restore = `INSERT INTO resources
+		(scope_environment, scope_account, resource_type, id, data, synced_at, updated_at)
+		SELECT scope_environment, scope_account, ?, id, data, synced_at, synced_at FROM `
+	const keepExisting = ` ON CONFLICT(scope_environment, scope_account, resource_type, id) DO NOTHING`
+	for _, source := range []struct{ table, query string }{
+		{"charges", restore + `charges WHERE ` + misroutedChargesPredicate + keepExisting},
+		{"payouts", restore + `payouts WHERE ` + misroutedPayoutsPredicate + keepExisting},
+	} {
+		if _, err := conn.ExecContext(ctx, source.query, source.table); err != nil {
+			return fmt.Errorf("restoring typed-only requests from %s: %w", source.table, err)
+		}
+	}
+
+	rows, err := conn.QueryContext(ctx, `
+		SELECT scope_environment, scope_account, resource_type, id, data, synced_at, updated_at
+		FROM resources
+		WHERE resource_type IN ('charges', 'payouts') AND `+misroutedResourcesPredicate+`
+		ORDER BY scope_environment, scope_account, resource_type, id`)
+	if err != nil {
+		return fmt.Errorf("reading misrouted capability requests: %w", err)
+	}
+	type misroutedRow struct {
+		scope        Scope
+		resourceType string
+		id           string
+		data         string
+		syncedAt     any
+		updatedAt    any
+	}
+	var misrouted []misroutedRow
+	for rows.Next() {
+		var r misroutedRow
+		if err := rows.Scan(&r.scope.Environment, &r.scope.Account, &r.resourceType, &r.id, &r.data, &r.syncedAt, &r.updatedAt); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scanning misrouted capability request: %w", err)
+		}
+		misrouted = append(misrouted, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterating misrouted capability requests: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	for _, r := range misrouted {
+		misroutedTime := effectiveResourceTime(r.updatedAt, r.syncedAt)
+		existing, err := conn.QueryContext(ctx, `SELECT updated_at, synced_at FROM resources
+			WHERE scope_environment = ? AND scope_account = ? AND id = ?
+			AND resource_type IN ('capability_requests', 'capability-requests') AND json_valid(data)`,
+			r.scope.Environment, r.scope.Account, r.id)
+		if err != nil {
+			return err
+		}
+		shouldPromote := true
+		for existing.Next() {
+			var updated, synced any
+			if err := existing.Scan(&updated, &synced); err != nil {
+				_ = existing.Close()
+				return err
+			}
+			t := effectiveResourceTime(updated, synced)
+			if t.IsZero() || !misroutedTime.After(t) {
+				shouldPromote = false
+			}
+		}
+		if err := existing.Err(); err != nil {
+			_ = existing.Close()
+			return err
+		}
+		if err := existing.Close(); err != nil {
+			return err
+		}
+
+		if shouldPromote {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(r.data), &obj); err != nil {
+				return fmt.Errorf("unmarshaling misrouted capability request %s: %w", r.id, err)
+			}
+			normalized, err := normalizeCapabilityRequest(ctx, conn, obj, json.RawMessage(r.data))
+			if err != nil {
+				return fmt.Errorf("normalizing misrouted capability request %s: %w", r.id, err)
+			}
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO resources (scope_environment, scope_account, id, resource_type, data, synced_at, updated_at)
+				VALUES (?, ?, ?, 'capability_requests', ?, ?, ?)
+				ON CONFLICT(scope_environment, scope_account, resource_type, id) DO UPDATE SET
+					data = excluded.data,
+					synced_at = excluded.synced_at,
+					updated_at = excluded.updated_at`,
+				r.scope.Environment, r.scope.Account, r.id, string(normalized), r.syncedAt, r.updatedAt,
+			); err != nil {
+				return fmt.Errorf("upserting migrated capability request %s: %w", r.id, err)
+			}
+			if err := indexScopedResource(ctx, conn, r.scope, "capability_requests", r.id, string(normalized)); err != nil {
+				return fmt.Errorf("indexing migrated capability request %s: %w", r.id, err)
+			}
+			if owner, _ := obj["accounts_id"].(string); owner != "" {
+				if _, err := conn.ExecContext(ctx, `
+					INSERT INTO "capability_requests" ("scope_environment", "scope_account", "id", "accounts_id", "data", "synced_at", "parent_id")
+					VALUES (?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT("scope_environment", "scope_account", "id") DO UPDATE SET
+						"accounts_id" = excluded."accounts_id",
+						"data" = excluded."data",
+						"synced_at" = excluded."synced_at",
+						"parent_id" = excluded."parent_id"`,
+					r.scope.Environment, r.scope.Account, r.id, owner, string(normalized), r.syncedAt, lookupFieldValue(obj, "parent_id"),
+				); err != nil {
+					return fmt.Errorf("upserting typed capability request %s: %w", r.id, err)
+				}
+			} else if _, err := conn.ExecContext(ctx, `DELETE FROM capability_requests
+				WHERE scope_environment = ? AND scope_account = ? AND id = ?`, r.scope.Environment, r.scope.Account, r.id); err != nil {
+				return fmt.Errorf("removing superseded typed capability request %s: %w", r.id, err)
+			}
+		}
+
+		if err := deleteFTSRows(ctx, conn, r.scope, r.resourceType, r.id); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx,
+			`DELETE FROM resources WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?`,
+			r.scope.Environment, r.scope.Account, r.resourceType, r.id,
+		); err != nil {
+			return fmt.Errorf("deleting misrouted capability request %s/%s: %w", r.resourceType, r.id, err)
+		}
+	}
+
+	for _, stmt := range []struct {
+		table string
+		query string
+	}{
+		{"charges", `DELETE FROM "charges" WHERE ` + misroutedChargesPredicate},
+		{"payouts", `DELETE FROM "payouts" WHERE ` + misroutedPayoutsPredicate},
+	} {
+		if _, err := conn.ExecContext(ctx, stmt.query); err != nil {
+			return fmt.Errorf("cleaning misrouted capability requests from %s: %w", stmt.table, err)
+		}
+	}
+	return nil
+}
+
+// scopedFTSRowID is the preferred (not necessarily unique) index slot.
 func scopedFTSRowID(scope Scope, resourceType, id string) int64 {
 	return ftsRowID(scope.Environment+"\x00"+scope.Account+"\x00"+resourceType, id)
 }
@@ -1266,23 +1438,37 @@ func (s *Store) upsertGenericResourceTx(tx *sql.Tx, resourceType, id string, dat
 		return err
 	}
 
-	ftsRowid := scopedFTSRowID(s.scope, resourceType, id)
-	// Use explicit rowid for FTS5 compatibility with modernc.org/sqlite.
-	// Standard DELETE WHERE column=? may not work on FTS5 virtual tables.
-	if _, err = tx.Exec(`DELETE FROM resources_fts WHERE rowid = ?`, ftsRowid); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: FTS index cleanup failed: %v\n", err)
-	}
-
-	if _, err = tx.Exec(
-		`INSERT INTO resources_fts (rowid, scope_environment, scope_account, id, resource_type, content)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		ftsRowid, s.scope.Environment, s.scope.Account, id, resourceType, string(data),
-	); err != nil {
-		// FTS insert failure is non-fatal
+	if err := indexScopedResource(context.Background(), tx, s.scope, resourceType, id, string(data)); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: FTS index update failed: %v\n", err)
 	}
 
 	return nil
+}
+
+// Start at the legacy rowid for compatibility; probe past other identities
+// rather than replacing a different resource whose hash happens to match.
+func indexScopedResource(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, scope Scope, resourceType, id, data string) error {
+	if err := deleteFTSRows(ctx, q, scope, resourceType, id); err != nil {
+		return err
+	}
+	for rid := scopedFTSRowID(scope, resourceType, id); ; rid++ {
+		var same bool
+		err := q.QueryRowContext(ctx, `SELECT scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?
+			FROM resources_fts WHERE rowid = ?`, scope.Environment, scope.Account, resourceType, id, rid).Scan(&same)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && !same {
+			continue
+		}
+		_, err = q.ExecContext(ctx, `INSERT OR REPLACE INTO resources_fts
+			(rowid, scope_environment, scope_account, id, resource_type, content) VALUES (?, ?, ?, ?, ?, ?)`,
+			rid, scope.Environment, scope.Account, id, resourceType, data)
+		return err
+	}
 }
 
 func (s *Store) Upsert(resourceType, id string, data json.RawMessage) error {
@@ -1332,29 +1518,19 @@ func (s *Store) List(resourceType string, limit int) ([]json.RawMessage, error) 
 }
 
 // ListAccountCapabilityRequests returns every stored capability request owned
-// by accountID, including legacy capability-requests writes and payment
-// capability requests routed into charges/payouts by sync's discriminator
-// dispatcher. Pick the latest stored copy before applying ownership so a
-// superseded row cannot make the same request visible under two accounts.
+// by accountID, including legacy capability-requests writes. Pick the latest
+// stored copy before applying ownership so a superseded row cannot make the
+// same request visible under two accounts.
 func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessage, error) {
-	// Keep real payments out of the result set in SQLite. CASE is lazy:
-	// raw response bodies never reach the JSON discriminator or owner lookup.
 	rows, err := s.db.Query(`
-		SELECT id, updated_at,
-			CASE resource_type WHEN 'capability_requests' THEN 0 WHEN 'capability-requests' THEN 1
-				WHEN 'charges' THEN 2 ELSE 3 END,
-			CASE WHEN coalesce(nullif(data ->> '$.accounts_id', ''), nullif(data ->> '$.account_id', ''), data ->> '$.parent_id') = ?
+		SELECT id, updated_at, synced_at,
+			CASE resource_type WHEN 'capability_requests' THEN 0 ELSE 1 END,
+			CASE WHEN NOT json_valid(data) THEN NULL
+				WHEN coalesce(nullif(data ->> '$.accounts_id', ''), nullif(data ->> '$.account_id', ''), data ->> '$.parent_id') = ?
 				THEN data END
 		FROM resources WHERE scope_environment = ? AND scope_account = ?
-		  AND resource_type IN ('capability_requests', 'capability-requests', 'charges', 'payouts')
-		  AND CASE
-			WHEN NOT json_valid(data) THEN 0
-			WHEN resource_type IN ('capability_requests', 'capability-requests') THEN 1
-			ELSE (CASE WHEN json_type(data, '$.type') IS NULL THEN data ->> '$.Type' ELSE data ->> '$.type' END) = resource_type
-				AND json_type(data, '$.paykey') IS NULL
-				AND json_type(data, '$.amount') IS NULL
-				AND json_type(data, '$.payment_date') IS NULL
-		  END`, accountID, s.scope.Environment, s.scope.Account)
+		  AND resource_type IN ('capability_requests', 'capability-requests')
+		  AND json_valid(data)`, accountID, s.scope.Environment, s.scope.Account)
 	if err != nil {
 		return nil, err
 	}
@@ -1369,14 +1545,11 @@ func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessa
 	var versions []version
 	for rows.Next() {
 		var v version
-		var updatedAt any
-		if err := rows.Scan(&v.id, &updatedAt, &v.priority, &v.data); err != nil {
+		var updatedAt, syncedAt any
+		if err := rows.Scan(&v.id, &updatedAt, &syncedAt, &v.priority, &v.data); err != nil {
 			return nil, err
 		}
-		v.updatedAt, err = resourceUpdateTime(updatedAt)
-		if err != nil {
-			return nil, err
-		}
+		v.updatedAt = effectiveResourceTime(updatedAt, syncedAt)
 		versions = append(versions, v)
 	}
 	if err := rows.Err(); err != nil {
@@ -1400,6 +1573,14 @@ func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessa
 		}
 	}
 	return results, nil
+}
+
+func effectiveResourceTime(updated, synced any) time.Time {
+	if t, err := resourceUpdateTime(updated); err == nil && !t.IsZero() {
+		return t
+	}
+	t, _ := resourceUpdateTime(synced)
+	return t
 }
 
 func resourceUpdateTime(value any) (time.Time, error) {
@@ -1638,7 +1819,9 @@ func (s *Store) UpsertAccounts(data json.RawMessage) error {
 
 // Sync supplies parent_id, while live responses identify the same owner as
 // account_id. Normalize before writing either projection (including FTS).
-func normalizeCapabilityRequest(tx *sql.Tx, obj map[string]any, data json.RawMessage) (json.RawMessage, error) {
+func normalizeCapabilityRequest(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, obj map[string]any, data json.RawMessage) (json.RawMessage, error) {
 	var owner string
 	for _, key := range []string{"accounts_id", "account_id", "parent_id"} {
 		if id, ok := lookupFieldValue(obj, key).(string); ok && id != "" {
@@ -1657,7 +1840,7 @@ func normalizeCapabilityRequest(tx *sql.Tx, obj map[string]any, data json.RawMes
 	obj["parent_id"] = owner
 	// Patch only parent_id; re-encoding obj would round large JSON numbers.
 	var normalized []byte
-	err := tx.QueryRow(`SELECT json_set(?, '$.parent_id', ?)`, string(data), owner).Scan(&normalized)
+	err := q.QueryRowContext(ctx, `SELECT json_set(?, '$.parent_id', ?)`, string(data), owner).Scan(&normalized)
 	return normalized, err
 }
 
@@ -1705,7 +1888,7 @@ func (s *Store) UpsertCapabilityRequests(data json.RawMessage) error {
 	}
 	defer tx.Rollback()
 
-	data, err = normalizeCapabilityRequest(tx, obj, data)
+	data, err = normalizeCapabilityRequest(context.Background(), tx, obj, data)
 	if err != nil {
 		return err
 	}
@@ -3794,7 +3977,7 @@ func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, 
 		}
 
 		if resourceType == "capability_requests" {
-			item, err = normalizeCapabilityRequest(tx, obj, item)
+			item, err = normalizeCapabilityRequest(context.Background(), tx, obj, item)
 			if err != nil {
 				return stored, extractFailures, fmt.Errorf("normalizing capability request %s: %w", id, err)
 			}

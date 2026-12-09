@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -512,4 +513,169 @@ func TestCapabilityRequestsListLocalIncludesPaymentTypesAfterWorkflowArchive(t *
 	}
 	_, results := decodeLocalCapabilityRequestsEnvelope(t, stdout)
 	assertCapabilityRequestIDs(t, results, "cr-arch-ind", "cr-arch-chg", "cr-arch-pay")
+
+	for _, table := range []string{"charges", "payouts"} {
+		sqlOut, sqlStderr, sqlErr := runRootForAPITest(t, []string{"--json", "sql", "SELECT id FROM " + table + " ORDER BY id"}, "")
+		if sqlErr != nil {
+			t.Fatalf("sql SELECT from %s after archive failed: %v\nstderr: %s", table, sqlErr, sqlStderr)
+		}
+		var rows []map[string]any
+		if err := json.Unmarshal([]byte(sqlOut), &rows); err != nil {
+			t.Fatalf("decode sql %s: %v\nstdout:\n%s", table, err, sqlOut)
+		}
+		if len(rows) != 0 {
+			t.Errorf("sql %s after archive = %v, want empty", table, rows)
+		}
+	}
+}
+
+func TestSyncKeepsCapabilityRequestsOutOfPaymentTables(t *testing.T) {
+	const accountID = "550e8400-e29b-41d4-a716-446655440015"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/accounts":
+			_, _ = w.Write([]byte(`{"data":[{"id":"` + accountID + `"}]}`))
+		case "/v1/accounts/" + accountID + "/capability_requests":
+			_, _ = w.Write([]byte(`{"data":[` +
+				`{"id":"cr-chg-1","account_id":"` + accountID + `","category":"payment_type","type":"charges","status":"active","enable":true},` +
+				`{"id":"cr-pay-1","account_id":"` + accountID + `","category":"payment_type","type":"payouts","status":"in_review","enable":true},` +
+				`{"id":"cr-ind-1","account_id":"` + accountID + `","category":"customer_type","type":"individuals","status":"active","enable":true}` +
+				`]}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	isolateStoreScopeEnv(t, server.URL)
+
+	if _, stderr, err := runRootForAPITest(t, []string{"--json", "sync", "--resources", "accounts,capability_requests"}, ""); err != nil {
+		t.Fatalf("sync failed: %v\nstderr: %s", err, stderr)
+	}
+	assertFreshCapabilityTables(t, defaultDBPath("straddle"), 3)
+
+	for _, table := range []string{"charges", "payouts"} {
+		sqlOut, stderr, err := runRootForAPITest(t, []string{"--json", "sql", "SELECT id FROM " + table}, "")
+		if err != nil {
+			t.Fatalf("sql SELECT from %s failed: %v\nstderr: %s", table, err, stderr)
+		}
+		var rows []map[string]any
+		if err := json.Unmarshal([]byte(sqlOut), &rows); err != nil {
+			t.Fatalf("decode sql %s output: %v\nstdout:\n%s", table, err, sqlOut)
+		}
+		if len(rows) != 0 {
+			t.Errorf("sql SELECT id FROM %s = %v, want empty", table, rows)
+		}
+	}
+
+	if _, _, err := runRootForAPITest(t, []string{"--json", "--data-source", "local", "charges", "get", "cr-chg-1"}, ""); err == nil {
+		t.Errorf("charges get cr-chg-1 --data-source local succeeded, want not-found error")
+	}
+	if _, _, err := runRootForAPITest(t, []string{"--json", "--data-source", "local", "payouts", "get", "cr-pay-1"}, ""); err == nil {
+		t.Errorf("payouts get cr-pay-1 --data-source local succeeded, want not-found error")
+	}
+
+	searchOut, stderr, err := runRootForAPITest(t, []string{"--json", "search", "cr-chg-1", "--type", "charges"}, "")
+	if err != nil {
+		t.Fatalf("search --type charges failed: %v\nstderr: %s", err, stderr)
+	}
+	_, searchResults := decodeLocalCapabilityRequestsEnvelope(t, searchOut)
+	if len(searchResults) != 0 {
+		t.Errorf("search cr-chg-1 --type charges = %v, want empty", searchResults)
+	}
+
+	statusOut, stderr, err := runRootForAPITest(t, []string{"--json", "workflow", "status"}, "")
+	if err != nil {
+		t.Fatalf("workflow status failed: %v\nstderr: %s", err, stderr)
+	}
+	var counts map[string]int
+	if err := json.Unmarshal([]byte(statusOut), &counts); err != nil {
+		t.Fatalf("decode workflow status: %v\nstdout:\n%s", err, statusOut)
+	}
+	if counts["capability_requests"] != 3 || counts["charges"] != 0 || counts["payouts"] != 0 {
+		t.Errorf("workflow status = %v, want capability_requests=3 charges=0 payouts=0", counts)
+	}
+
+	listOut, stderr, err := runRootForAPITest(t, []string{"--json", "--data-source", "local", "accounts", "capability-requests", "list", accountID}, "")
+	if err != nil {
+		t.Fatalf("local capability-requests list failed: %v\nstderr: %s", err, stderr)
+	}
+	_, listResults := decodeLocalCapabilityRequestsEnvelope(t, listOut)
+	assertCapabilityRequestIDs(t, listResults, "cr-chg-1", "cr-pay-1", "cr-ind-1")
+}
+
+func TestCLICommandsRepairPreExistingMisroutedCapabilityRequests(t *testing.T) {
+	const accountID = "550e8400-e29b-41d4-a716-446655440016"
+	isolateStoreScopeEnv(t, "https://sandbox.straddle.com")
+
+	db, err := store.Open(defaultDBPath("straddle"), testStoreScope(t))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := db.UpsertCharges(json.RawMessage(`{"id":"cr-misrouted-chg","account_id":"` + accountID + `","category":"payment_type","type":"charges","status":"active","enable":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertPayouts(json.RawMessage(`{"id":"cr-misrouted-pay","account_id":"` + accountID + `","category":"payment_type","type":"payouts","status":"in_review","enable":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertCharges(json.RawMessage(`{"id":"chg-real-keep","paykey":"pk_keep","amount":2500,"currency":"USD","payment_date":"2026-01-15","status":"paid"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertPayouts(json.RawMessage(`{"id":"pay-real-keep","paykey":"pk_keep2","amount":1500,"currency":"USD","payment_date":"2026-01-15","status":"paid"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", defaultDBPath("straddle")+"?mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("PRAGMA user_version = 3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	sqlOut, stderr, err := runRootForAPITest(t, []string{"--json", "sql", "SELECT id FROM charges ORDER BY id"}, "")
+	if err != nil {
+		t.Fatalf("sql SELECT from charges failed: %v\nstderr: %s", err, stderr)
+	}
+	var chargeRows []map[string]any
+	if err := json.Unmarshal([]byte(sqlOut), &chargeRows); err != nil {
+		t.Fatalf("decode sql charges: %v\nstdout:\n%s", err, sqlOut)
+	}
+	if len(chargeRows) != 1 || chargeRows[0]["id"] != "chg-real-keep" {
+		t.Errorf("sql charges after repair = %v, want only chg-real-keep", chargeRows)
+	}
+
+	listOut, stderr, err := runRootForAPITest(t, []string{"--json", "--data-source", "local", "accounts", "capability-requests", "list", accountID}, "")
+	if err != nil {
+		t.Fatalf("local capability-requests list after repair failed: %v\nstderr: %s", err, stderr)
+	}
+	_, listResults := decodeLocalCapabilityRequestsEnvelope(t, listOut)
+	assertCapabilityRequestIDs(t, listResults, "cr-misrouted-chg", "cr-misrouted-pay")
+
+	if _, _, err := runRootForAPITest(t, []string{"--json", "--data-source", "local", "charges", "get", "cr-misrouted-chg"}, ""); err == nil {
+		t.Errorf("charges get cr-misrouted-chg --data-source local succeeded after repair, want not-found")
+	}
+}
+
+func assertFreshCapabilityTables(t *testing.T, path string, want int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for table, expected := range map[string]int{"capability_requests": want, "charges": 0, "payouts": 0} {
+		var typed, generic int
+		if err := db.QueryRow(`SELECT (SELECT count(*) FROM `+table+`), (SELECT count(*) FROM resources WHERE resource_type = ?)`, table).Scan(&typed, &generic); err != nil {
+			t.Fatal(err)
+		}
+		if typed != expected || generic != expected {
+			t.Errorf("fresh %s: typed=%d generic=%d, want %d each", table, typed, generic, expected)
+		}
+	}
 }
