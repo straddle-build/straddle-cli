@@ -3,10 +3,13 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/straddle-build/straddle-cli/internal/cliutil"
@@ -43,7 +46,7 @@ func newAuthSetupCmd(_ *rootFlags) *cobra.Command {
 			fmt.Fprintln(w, "")
 			fmt.Fprintln(w, "Then set:")
 			fmt.Fprintln(w, "  export STRADDLE_API_KEY=\"<your-token>\"")
-			fmt.Fprintln(w, "  straddle auth set-token <token>")
+			fmt.Fprintln(w, "  straddle auth set-token --stdin   # pipe token via stdin")
 			fmt.Fprintln(w, "")
 			fmt.Fprintln(w, "Docs: https://docs.straddle.com/api-reference/authentication")
 			if !launch {
@@ -118,7 +121,7 @@ func newAuthStatusCmd(flags *rootFlags) *cobra.Command {
 				fmt.Fprintln(w, "")
 				fmt.Fprintln(w, "Set your token:")
 				fmt.Fprintln(w, "  export STRADDLE_API_KEY=\"your-token-here\"")
-				fmt.Fprintf(w, "  straddle auth set-token <token>\n")
+				fmt.Fprintln(w, "  straddle auth set-token --stdin   # pipe token via stdin")
 				return authErr(fmt.Errorf("no credentials configured"))
 			}
 
@@ -130,19 +133,34 @@ func newAuthStatusCmd(flags *rootFlags) *cobra.Command {
 	}
 }
 
+const maxSetTokenStdinBytes = 64 * 1024
+
 func newAuthSetTokenCmd(flags *rootFlags) *cobra.Command {
-	return &cobra.Command{
-		Use:     "set-token <token>",
-		Short:   "Save an API token to the config file",
-		Example: "  straddle auth set-token YOUR_TOKEN_HERE",
-		Args:    cobra.ExactArgs(1),
+	var useStdin bool
+	cmd := &cobra.Command{
+		Use:   "set-token [<token>]",
+		Short: "Save an API token to the config file",
+		Long: `Save an API token to the config file.
+
+Pass --stdin to read the token from standard input (max 64 KiB; trailing
+newlines are trimmed) so the secret does not appear in command arguments,
+shell history, or process listings.`,
+		Example: `  printf '%s\n' "$STRADDLE_API_KEY" | straddle auth set-token --stdin
+  op read "op://Vault/Straddle/api-key" | straddle auth set-token --stdin
+  straddle auth set-token --stdin < /path/to/token-file`,
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			token, err := resolveSetToken(useStdin, cmd.InOrStdin(), args)
+			if err != nil {
+				return err
+			}
+
 			cfg, err := config.Load(flags.configPath)
 			if err != nil {
 				return configErr(err)
 			}
 
-			if err := cfg.SaveTokens("", "", args[0], "", cfg.TokenExpiry); err != nil {
+			if err := cfg.SaveTokens("", "", token, "", cfg.TokenExpiry); err != nil {
 				return configErr(fmt.Errorf("saving token: %w", err))
 			}
 
@@ -157,6 +175,40 @@ func newAuthSetTokenCmd(flags *rootFlags) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&useStdin, "stdin", false, "Read API token from stdin (max 64 KiB)")
+	return cmd
+}
+
+func resolveSetToken(useStdin bool, r io.Reader, args []string) (string, error) {
+	if useStdin && len(args) > 0 {
+		return "", usageErr(errors.New("cannot pass both a positional token argument and --stdin"))
+	}
+	if !useStdin {
+		switch len(args) {
+		case 0:
+			return "", usageErr(errors.New("token is required (pass a <token> argument or --stdin)"))
+		case 1:
+			if strings.TrimSpace(args[0]) == "" {
+				return "", usageErr(errors.New("token must not be empty"))
+			}
+			return args[0], nil
+		default:
+			return "", usageErr(fmt.Errorf("accepts at most 1 argument, received %d", len(args)))
+		}
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(r, maxSetTokenStdinBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("reading token from stdin: %w", err)
+	}
+	if len(raw) > maxSetTokenStdinBytes {
+		return "", usageErr(fmt.Errorf("token from stdin exceeds maximum size of %d bytes (64 KiB)", maxSetTokenStdinBytes))
+	}
+	token := strings.TrimRight(string(raw), "\r\n")
+	if strings.TrimSpace(token) == "" {
+		return "", usageErr(errors.New("token from stdin must not be empty"))
+	}
+	return token, nil
 }
 
 func newAuthLogoutCmd(flags *rootFlags) *cobra.Command {

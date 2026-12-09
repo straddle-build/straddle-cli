@@ -179,6 +179,7 @@ command straddle auth logout
   --help type=bool default="false" usage="help for logout"
 command straddle auth set-token
   --help type=bool default="false" usage="help for set-token"
+  --stdin type=bool default="false" usage="Read API token from stdin (max 64 KiB)"
 command straddle auth setup
   --help type=bool default="false" usage="help for setup"
   --launch type=bool default="false" usage="Open the setup URL in your default browser"

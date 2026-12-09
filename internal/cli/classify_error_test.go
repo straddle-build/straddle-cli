@@ -111,7 +111,8 @@ func TestClassifyAPIError(t *testing.T) {
 			name:     "401 check token hint",
 			err:      &client.APIError{Method: "GET", Path: "/v1/charges", StatusCode: 401, Body: `{"error":{"message":"unauthorized"}}`},
 			wantCode: 4,
-			wantSub:  "check your token",
+			wantSub:  "straddle auth set-token --stdin",
+			notSub:   "<token>",
 		},
 		{
 			name:     "403 permission denied hint",
