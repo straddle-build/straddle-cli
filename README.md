@@ -86,6 +86,18 @@ List commands return one page by default. Add `--all` to fetch the remaining pag
 straddle customers list --help
 ```
 
+## Seed Sandbox data
+
+A new Sandbox account has nothing to sync. Create a fixed set of fixtures:
+
+```sh
+straddle sandbox seed
+```
+
+`sandbox seed` creates a verified customer, a customer in review, an active and a rejected paykey, a paid charge, a charge that fails with R01 (insufficient funds), and a paid payout. It prints each fixture's ID, current status, and whether this run created or reused it, then the commands to run next. Sandbox moves new payments to their outcomes asynchronously, usually within 1-2 minutes; run `sandbox seed` again to see updated statuses. After that, `sync`, `pipeline`, `returns`, and `review-queue` have data to show. `reconcile` also needs a funding event: `straddle funding-events create --funding-event-job-type charges` simulates one for the whole account.
+
+Each fixture's `external_id` comes from `--seed-key` (default `default`), so running the command again reuses the existing fixtures instead of creating duplicates. Pass another `--seed-key` for a separate set. SaaS and marketplace platforms need an embedded account for the charges and payouts. The command writes only to Sandbox or a local test server and refuses production, even with `--yes`.
+
 ## Sync and investigate payments
 
 Sync data before using local search and analysis:

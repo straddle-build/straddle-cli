@@ -142,6 +142,7 @@ These are the command families that make this repo more than a direct API wrappe
 - `expiring` — show paykeys nearing expiry or blocked-but-unblockable.
 - `cashflow` — aggregate money in vs money out over time with daily or weekly buckets.
 - `sandbox` — print deterministic sandbox outcomes and test bank details.
+- `sandbox seed` — create idempotent Sandbox fixtures (customers, paykeys, charges, a payout) keyed by `--seed-key`; refuses any destination other than Sandbox or loopback.
 - `setup` — set the integration type that controls `Straddle-Account-Id` scoping.
 - `use-account` — set or clear the current embedded account for platform calls.
 - `sql`: run read-only queries against an in-memory snapshot of the local SQLite database for the active scope. See `straddle sql --help` for the accepted query shape.
