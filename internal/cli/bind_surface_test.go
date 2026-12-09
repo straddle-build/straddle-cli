@@ -1146,3 +1146,144 @@ func TestOverlayEnumAnnotationMatchesContract(t *testing.T) {
 		t.Fatal("no overlay enum annotations found to compare against contract enums")
 	}
 }
+
+func TestFundingEventPaymentsDefaultPagination(t *testing.T) {
+	cases := []struct {
+		name           string
+		args           []string
+		wantPageNumber string
+		wantPageSize   string
+	}{
+		{
+			name:           "default invocation uses contract pagination defaults",
+			wantPageNumber: "1",
+			wantPageSize:   "100",
+		},
+		{
+			name:           "explicit flags override defaults",
+			args:           []string{"--page-number", "2", "--page-size", "25"},
+			wantPageNumber: "2",
+			wantPageSize:   "25",
+		},
+		{
+			name:           "all flag starts at page 1 with default page size 100",
+			args:           []string{"--all"},
+			wantPageNumber: "1",
+			wantPageSize:   "100",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var capturedQuery url.Values
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				capturedQuery = r.URL.Query()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":[{"id":"` + goldenUUID + `"}],"meta":{"page_number":1,"page_size":100,"total_items":1,"total_pages":1}}`))
+			}))
+			defer server.Close()
+			isolateSurfaceConfig(t, server.URL)
+
+			args := append([]string{"--agent", "--no-cache", "--data-source=live", "funding-event-payments", goldenUUID}, tc.args...)
+			_, _, err := runRootForAPITest(t, args, "")
+			if err != nil {
+				t.Fatalf("funding-event-payments: %v", err)
+			}
+			if capturedQuery == nil {
+				t.Fatal("expected request to reach the server")
+			}
+			if got := capturedQuery.Get("page_number"); got != tc.wantPageNumber {
+				t.Errorf("page_number = %q, want %q (raw=%q)", got, tc.wantPageNumber, capturedQuery.Encode())
+			}
+			if got := capturedQuery.Get("page_size"); got != tc.wantPageSize {
+				t.Errorf("page_size = %q, want %q (raw=%q)", got, tc.wantPageSize, capturedQuery.Encode())
+			}
+		})
+	}
+}
+
+func TestPaginationQueryFlagsWithoutDefaultsDoNotEmitZero(t *testing.T) {
+	s := surface.Surface{
+		Endpoint:    "widgets.list",
+		OperationID: "listWidgets",
+		Method:      http.MethodGet,
+		Path:        "/v1/widgets",
+		Flags: []surface.Flag{
+			{Name: "page-number", In: surface.InQuery, Key: "page_number", Kind: surface.KindInteger},
+			{Name: "page-size", In: surface.InQuery, Key: "page_size", Kind: surface.KindInteger},
+		},
+	}
+
+	t.Run("omitted without defaults does not send zero", func(t *testing.T) {
+		var capturedQuery url.Values
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			capturedQuery = r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}))
+		defer server.Close()
+		isolateSurfaceConfig(t, server.URL)
+
+		if _, _, err := runSurfaceCommand(t, s, nil, ""); err != nil {
+			t.Fatalf("runSurfaceCommand: %v", err)
+		}
+		if capturedQuery.Has("page_number") {
+			t.Errorf("unexpected page_number=%q without default", capturedQuery.Get("page_number"))
+		}
+		if capturedQuery.Has("page_size") {
+			t.Errorf("unexpected page_size=%q without default", capturedQuery.Get("page_size"))
+		}
+	})
+
+	t.Run("explicit values are sent", func(t *testing.T) {
+		var capturedQuery url.Values
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			capturedQuery = r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}))
+		defer server.Close()
+		isolateSurfaceConfig(t, server.URL)
+
+		if _, _, err := runSurfaceCommand(t, s, []string{"--page-number", "3", "--page-size", "50"}, ""); err != nil {
+			t.Fatalf("runSurfaceCommand: %v", err)
+		}
+		if got := capturedQuery.Get("page_number"); got != "3" {
+			t.Errorf("page_number = %q, want 3", got)
+		}
+		if got := capturedQuery.Get("page_size"); got != "50" {
+			t.Errorf("page_size = %q, want 50", got)
+		}
+	})
+}
+
+func TestAllPageSizeCommandsSendDefaultOneAndHundred(t *testing.T) {
+	setGoldenEnvironment(t)
+	t.Setenv("STRADDLE_BASE_URL", "https://golden.test")
+	endpoints := collectGoldenEndpoints(RootCmd())
+	checked := 0
+	for _, endpoint := range endpoints {
+		cmd := RootCmd()
+		target, _, err := cmd.Find(endpoint.commandPath)
+		if err != nil {
+			t.Fatalf("find %v: %v", endpoint.commandPath, err)
+		}
+		if target.Flags().Lookup("page-size") == nil {
+			continue
+		}
+		checked++
+		run := runGoldenCommand(t, endpoint, goldenMode{name: "dry-run-agent", args: []string{"--dry-run", "--agent"}})
+		if run.err != nil {
+			t.Fatalf("%s dry-run: %v", endpoint.id, run.err)
+		}
+		preview := string(run.stderr)
+		if strings.Contains(preview, "page_number=0") || strings.Contains(preview, "page_size=0") {
+			t.Errorf("%s emitted zero pagination param:\n%s", endpoint.id, preview)
+		}
+		if !strings.Contains(preview, "page_number=1") || !strings.Contains(preview, "page_size=100") {
+			t.Errorf("%s missing default pagination params:\n%s", endpoint.id, preview)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("expected at least one command with --page-size")
+	}
+}

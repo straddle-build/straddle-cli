@@ -185,10 +185,15 @@ func (b *surfaceFlagBinding) register(cmd *cobra.Command) {
 }
 
 func (b *surfaceFlagBinding) included(cmd *cobra.Command) bool {
-	if b.definition.In == surface.InQuery && b.definition.Name == "page-number" {
+	if cmd.Flags().Changed(b.definition.Name) || b.definition.Default != "" {
 		return true
 	}
-	return cmd.Flags().Changed(b.definition.Name) || b.definition.Default != ""
+	if b.definition.In == surface.InQuery && (b.definition.Name == "page-number" || b.definition.Name == "page-size") {
+		if flag := cmd.Flags().Lookup(b.definition.Name); flag != nil && flag.DefValue != "" && flag.DefValue != "0" {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *surfaceFlagBinding) value() (surfaceFlagValue, error) {
