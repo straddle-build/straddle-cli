@@ -4,7 +4,7 @@
 
 The README and command tree imply a practical workflow:
 
-1. verify credentials and connectivity with `doctor`
+1. verify connectivity with `doctor` (and credentials with `doctor --verify-auth`)
 2. sync the local store
 3. use search, payments, reconciliation, and analytics commands against synced data
 4. use account-scoping commands when working in Embed/SaaS/marketplace contexts
