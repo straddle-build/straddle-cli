@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,20 +23,22 @@ func newTailCmd(flags *rootFlags) *cobra.Command {
 		Use:         "tail [resource]",
 		Short:       "Stream live changes by polling the API at regular intervals",
 		Annotations: map[string]string{"mcp:read-only": "true"},
-		Long: `Tail streams live data changes by polling the API at configurable intervals.
-Events are emitted as NDJSON to stdout for piping to other tools.
-Gracefully shuts down on SIGTERM/SIGINT.
+		Long: fmt.Sprintf(`Tail polls a syncable resource endpoint and emits records as NDJSON to stdout
+for piping to other tools. Valid resources: %s.
 
-Note: For APIs with WebSocket or SSE support, a future version will use
-native streaming instead of polling.`,
-		Example: `  # Tail all changes every 10 seconds
-  straddle tail --interval 10s
+By default, tail polls continuously at --interval and shuts down gracefully on
+SIGTERM/SIGINT. Pass --follow=false to perform a single poll and exit.
 
-  # Tail a specific resource
-  straddle tail messages --interval 5s
+For payment-lifecycle webhook events and polling notification streams, use
+`+"`straddle events tail`"+` instead.`, strings.Join(tailKnownResources(), ", ")),
+		Example: `  # Poll customers every 10 seconds
+  straddle tail customers --interval 10s
 
-  # Pipe to jq for filtering
-  straddle tail events --interval 30s | jq 'select(.type == "error")'`,
+  # Fetch payments once and exit
+  straddle tail payments --follow=false
+
+  # Poll paykeys every 30 seconds and filter with jq
+  straddle tail paykeys --interval 30s | jq '.data'`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				resource = args[0]
@@ -51,7 +54,7 @@ native streaming instead of polling.`,
 				}, flags)
 			}
 			if resource == "" {
-				return fmt.Errorf("resource name required (e.g., 'tail messages')")
+				return fmt.Errorf("resource name required (e.g., 'tail customers')")
 			}
 
 			c, err := flags.newClient()
@@ -69,14 +72,20 @@ native streaming instead of polling.`,
 				return fmt.Errorf("unknown tail resource %q: %w", resource, err)
 			}
 
+			enc := json.NewEncoder(cmd.OutOrStdout())
+
+			if !follow {
+				if err := fetchAndEmit(c, path, enc); err != nil {
+					return classifyAPIError(err, flags)
+				}
+				return nil
+			}
+
 			sig := make(chan os.Signal, 1)
 			signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
-
-			enc := json.NewEncoder(cmd.OutOrStdout())
-
 			fmt.Fprintf(os.Stderr, "Tailing %s every %s (Ctrl+C to stop)\n", resource, interval)
 
 			// Initial fetch

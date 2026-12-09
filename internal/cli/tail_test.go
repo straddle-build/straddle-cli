@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -303,5 +304,227 @@ func TestTailResourceToPathIntegration(t *testing.T) {
 				t.Fatalf("fetchAndEmit(%q) emitted %d events, want 2; output=%s", path, got, buf.String())
 			}
 		})
+	}
+}
+
+func TestTailSinglePollSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "positional resource",
+			args: []string{"tail", "customers", "--follow=false", "--interval", "10ms"},
+		},
+		{
+			name: "resource flag",
+			args: []string{"tail", "--resource", "customers", "--follow=false", "--interval", "10ms"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.URL.Path != "/v1/customers" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[{"id":"cust_1","name":"Alice"},{"id":"cust_2","name":"Bob"}]`))
+			}))
+			defer server.Close()
+
+			isolateAPIConfig(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			type result struct {
+				stdout string
+				stderr string
+				err    error
+			}
+			done := make(chan result, 1)
+			go func() {
+				stdout, stderr, err := runRootForAPITest(t, tc.args, "")
+				done <- result{stdout: stdout, stderr: stderr, err: err}
+			}()
+
+			var res result
+			select {
+			case res = <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("tail --follow=false hung past 2s deadline (requests=%d)", requests.Load())
+			}
+
+			if res.err != nil {
+				t.Fatalf("tail --follow=false returned error: %v", res.err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("requests = %d, want 1", got)
+			}
+			if strings.Contains(res.stderr, "Ctrl+C to stop") {
+				t.Errorf("single-poll stderr should not advertise Ctrl+C loop; got=%q", res.stderr)
+			}
+			events := decodeTailEvents(t, []byte(res.stdout))
+			if len(events) != 2 {
+				t.Fatalf("got %d events, want 2; stdout=%s", len(events), res.stdout)
+			}
+			for i, wantID := range []string{"cust_1", "cust_2"} {
+				data, ok := events[i]["data"].(map[string]any)
+				if !ok || data["id"] != wantID {
+					t.Errorf("event[%d].data = %v, want id=%q", i, events[i]["data"], wantID)
+				}
+			}
+		})
+	}
+}
+
+func TestTailSinglePollErrorReturnsNonzero(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		wantCode int
+	}{
+		{name: "unauthorized", status: http.StatusUnauthorized, wantCode: 4},
+		{name: "not_found", status: http.StatusNotFound, wantCode: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":"request failed"}`))
+			}))
+			defer server.Close()
+
+			isolateAPIConfig(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			type result struct {
+				stdout string
+				err    error
+			}
+			done := make(chan result, 1)
+			go func() {
+				stdout, _, err := runRootForAPITest(t, []string{"tail", "customers", "--follow=false", "--interval", "10ms"}, "")
+				done <- result{stdout: stdout, err: err}
+			}()
+
+			var res result
+			select {
+			case res = <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("tail --follow=false hung on HTTP %d past 2s deadline (requests=%d)", tc.status, requests.Load())
+			}
+
+			if res.err == nil {
+				t.Fatalf("tail --follow=false returned nil error on HTTP %d, want nonzero error", tc.status)
+			}
+			if got := ExitCode(res.err); got != tc.wantCode {
+				t.Errorf("ExitCode(err) = %d, want %d (err=%v)", got, tc.wantCode, res.err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("requests = %d, want 1", got)
+			}
+			if res.stdout != "" {
+				t.Errorf("expected empty stdout on error, got %q", res.stdout)
+			}
+		})
+	}
+}
+
+func TestTailHelpExamplesAndEventsTailPointer(t *testing.T) {
+	stdout, _, err := runRootForAPITest(t, []string{"tail", "--help"}, "")
+	if err != nil {
+		t.Fatalf("tail --help returned error: %v", err)
+	}
+
+	if !strings.Contains(stdout, "straddle events tail") {
+		t.Errorf("tail --help must note `straddle events tail`; got:\n%s", stdout)
+	}
+	lower := strings.ToLower(stdout)
+	if !strings.Contains(lower, "webhook") || !strings.Contains(lower, "notification") {
+		t.Errorf("tail --help must mention webhook and notification consumers for events tail; got:\n%s", stdout)
+	}
+
+	known := make(map[string]bool)
+	for _, r := range tailKnownResources() {
+		known[r] = true
+		if !strings.Contains(stdout, r) {
+			t.Errorf("tail --help must list valid resource %q; got:\n%s", r, stdout)
+		}
+	}
+
+	root := RootCmd()
+	tailCmd, _, err := root.Find([]string{"tail"})
+	if err != nil {
+		t.Fatalf("Find(tail) error: %v", err)
+	}
+	if strings.TrimSpace(tailCmd.Example) == "" {
+		t.Fatal("tail command Example must not be empty")
+	}
+
+	var exampleCount int
+	for _, line := range strings.Split(tailCmd.Example, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Strip any trailing pipeline (e.g. `| jq ...`) before tokenizing.
+		if pipe := strings.Index(line, "|"); pipe >= 0 {
+			line = strings.TrimSpace(line[:pipe])
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "straddle" || fields[1] != "tail" {
+			t.Errorf("unexpected tail example line %q", line)
+			continue
+		}
+		exampleCount++
+
+		var resource string
+		for i := 2; i < len(fields); i++ {
+			tok := fields[i]
+			if tok == "--resource" && i+1 < len(fields) {
+				resource = fields[i+1]
+				break
+			}
+			if strings.HasPrefix(tok, "--resource=") {
+				resource = strings.TrimPrefix(tok, "--resource=")
+				break
+			}
+			if strings.HasPrefix(tok, "-") {
+				// Skip flag value if passed as `--flag value` (for flags taking values).
+				if !strings.Contains(tok, "=") && i+1 < len(fields) && !strings.HasPrefix(fields[i+1], "-") {
+					i++
+				}
+				continue
+			}
+			resource = tok
+			break
+		}
+		if resource == "" {
+			t.Errorf("tail example %q is missing a resource name", line)
+			continue
+		}
+		if !known[resource] {
+			t.Errorf("tail example %q uses resource %q not in tailKnownResources() (%v)", line, resource, tailKnownResources())
+		}
+	}
+	if exampleCount == 0 {
+		t.Fatal("found zero command lines in tail Example")
+	}
+}
+
+func TestTailMissingResourceErrorUsesValidResource(t *testing.T) {
+	isolateAPIConfig(t)
+	_, _, err := runRootForAPITest(t, []string{"tail"}, "")
+	if err == nil {
+		t.Fatal("tail with no resource returned nil error")
+	}
+	if strings.Contains(err.Error(), "messages") {
+		t.Errorf("missing-resource error still mentions nonexistent 'messages': %v", err)
 	}
 }
