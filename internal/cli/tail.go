@@ -69,14 +69,20 @@ native streaming instead of polling.`,
 				return fmt.Errorf("unknown tail resource %q: %w", resource, err)
 			}
 
+			enc := json.NewEncoder(cmd.OutOrStdout())
+
+			if !follow {
+				if err := fetchAndEmit(c, path, enc); err != nil {
+					return classifyAPIError(err, flags)
+				}
+				return nil
+			}
+
 			sig := make(chan os.Signal, 1)
 			signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
-
-			enc := json.NewEncoder(cmd.OutOrStdout())
-
 			fmt.Fprintf(os.Stderr, "Tailing %s every %s (Ctrl+C to stop)\n", resource, interval)
 
 			// Initial fetch

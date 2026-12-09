@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -301,6 +302,135 @@ func TestTailResourceToPathIntegration(t *testing.T) {
 			}
 			if got := len(decodeTailEvents(t, buf.Bytes())); got != 2 {
 				t.Fatalf("fetchAndEmit(%q) emitted %d events, want 2; output=%s", path, got, buf.String())
+			}
+		})
+	}
+}
+
+func TestTailSinglePollSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "positional resource",
+			args: []string{"tail", "customers", "--follow=false", "--interval", "10ms"},
+		},
+		{
+			name: "resource flag",
+			args: []string{"tail", "--resource", "customers", "--follow=false", "--interval", "10ms"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.URL.Path != "/v1/customers" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[{"id":"cust_1","name":"Alice"},{"id":"cust_2","name":"Bob"}]`))
+			}))
+			defer server.Close()
+
+			isolateAPIConfig(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			type result struct {
+				stdout string
+				stderr string
+				err    error
+			}
+			done := make(chan result, 1)
+			go func() {
+				stdout, stderr, err := runRootForAPITest(t, tc.args, "")
+				done <- result{stdout: stdout, stderr: stderr, err: err}
+			}()
+
+			var res result
+			select {
+			case res = <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("tail --follow=false hung past 2s deadline (requests=%d)", requests.Load())
+			}
+
+			if res.err != nil {
+				t.Fatalf("tail --follow=false returned error: %v", res.err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("requests = %d, want 1", got)
+			}
+			if strings.Contains(res.stderr, "Ctrl+C to stop") {
+				t.Errorf("single-poll stderr should not advertise Ctrl+C loop; got=%q", res.stderr)
+			}
+			events := decodeTailEvents(t, []byte(res.stdout))
+			if len(events) != 2 {
+				t.Fatalf("got %d events, want 2; stdout=%s", len(events), res.stdout)
+			}
+			for i, wantID := range []string{"cust_1", "cust_2"} {
+				data, ok := events[i]["data"].(map[string]any)
+				if !ok || data["id"] != wantID {
+					t.Errorf("event[%d].data = %v, want id=%q", i, events[i]["data"], wantID)
+				}
+			}
+		})
+	}
+}
+
+func TestTailSinglePollErrorReturnsNonzero(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		wantCode int
+	}{
+		{name: "unauthorized", status: http.StatusUnauthorized, wantCode: 4},
+		{name: "not_found", status: http.StatusNotFound, wantCode: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":"request failed"}`))
+			}))
+			defer server.Close()
+
+			isolateAPIConfig(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			type result struct {
+				stdout string
+				err    error
+			}
+			done := make(chan result, 1)
+			go func() {
+				stdout, _, err := runRootForAPITest(t, []string{"tail", "customers", "--follow=false", "--interval", "10ms"}, "")
+				done <- result{stdout: stdout, err: err}
+			}()
+
+			var res result
+			select {
+			case res = <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("tail --follow=false hung on HTTP %d past 2s deadline (requests=%d)", tc.status, requests.Load())
+			}
+
+			if res.err == nil {
+				t.Fatalf("tail --follow=false returned nil error on HTTP %d, want nonzero error", tc.status)
+			}
+			if got := ExitCode(res.err); got != tc.wantCode {
+				t.Errorf("ExitCode(err) = %d, want %d (err=%v)", got, tc.wantCode, res.err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("requests = %d, want 1", got)
+			}
+			if res.stdout != "" {
+				t.Errorf("expected empty stdout on error, got %q", res.stdout)
 			}
 		})
 	}
