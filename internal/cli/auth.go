@@ -46,7 +46,7 @@ func newAuthSetupCmd(_ *rootFlags) *cobra.Command {
 			fmt.Fprintln(w, "")
 			fmt.Fprintln(w, "Then set:")
 			fmt.Fprintln(w, "  export STRADDLE_API_KEY=\"<your-token>\"")
-			fmt.Fprintln(w, "  straddle auth set-token <token>")
+			fmt.Fprintln(w, "  straddle auth set-token --stdin   # pipe token via stdin")
 			fmt.Fprintln(w, "")
 			fmt.Fprintln(w, "Docs: https://docs.straddle.com/api-reference/authentication")
 			if !launch {
@@ -121,7 +121,7 @@ func newAuthStatusCmd(flags *rootFlags) *cobra.Command {
 				fmt.Fprintln(w, "")
 				fmt.Fprintln(w, "Set your token:")
 				fmt.Fprintln(w, "  export STRADDLE_API_KEY=\"your-token-here\"")
-				fmt.Fprintf(w, "  straddle auth set-token <token>\n")
+				fmt.Fprintln(w, "  straddle auth set-token --stdin   # pipe token via stdin")
 				return authErr(fmt.Errorf("no credentials configured"))
 			}
 
@@ -133,7 +133,7 @@ func newAuthStatusCmd(flags *rootFlags) *cobra.Command {
 	}
 }
 
-const maxSetTokenStdinBytes = 64 << 10 // 64 KiB
+const maxSetTokenStdinBytes = 64 * 1024
 
 func newAuthSetTokenCmd(flags *rootFlags) *cobra.Command {
 	var useStdin bool

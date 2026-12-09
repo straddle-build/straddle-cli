@@ -246,3 +246,30 @@ func TestAuthSetTokenHelpShowsStdinAndBound(t *testing.T) {
 		t.Fatalf("help output still shows literal token example:\n%s", out)
 	}
 }
+
+func TestAuthSetupAndStatusHintsUseStdin(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+
+	setupOut, _, err := runAuthCmdForTest(t, cfgPath, []string{"auth", "setup"}, "")
+	if err != nil {
+		t.Fatalf("auth setup failed: %v", err)
+	}
+	if !strings.Contains(setupOut, "straddle auth set-token --stdin") {
+		t.Fatalf("auth setup hint missing --stdin:\n%s", setupOut)
+	}
+	if strings.Contains(setupOut, "straddle auth set-token <token>") {
+		t.Fatalf("auth setup hint still shows positional <token>:\n%s", setupOut)
+	}
+
+	statusOut, _, err := runAuthCmdForTest(t, cfgPath, []string{"auth", "status"}, "")
+	if err == nil {
+		t.Fatal("expected auth status without credentials to fail")
+	}
+	if !strings.Contains(statusOut, "straddle auth set-token --stdin") {
+		t.Fatalf("auth status hint missing --stdin:\n%s", statusOut)
+	}
+	if strings.Contains(statusOut, "straddle auth set-token <token>") {
+		t.Fatalf("auth status hint still shows positional <token>:\n%s", statusOut)
+	}
+}

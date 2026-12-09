@@ -61,13 +61,13 @@ $env:STRADDLE_API_KEY = "YOUR_SANDBOX_API_KEY"
 $env:STRADDLE_ENVIRONMENT = "sandbox"
 ```
 
-To save a token across shell sessions, replace the placeholder in this command:
+To save a token across shell sessions without putting it in command arguments or shell history, pipe it to `auth set-token --stdin`:
 
 ```sh
-straddle auth set-token "YOUR_SANDBOX_API_KEY"
+op read "op://Vault/Straddle/api-key" | straddle auth set-token --stdin
 ```
 
-`auth set-token` replaces all saved credentials in the configuration file, including credentials saved by earlier versions. The file uses owner-only permissions. An exported `STRADDLE_API_KEY` takes precedence; the command saves only the token you pass. The token argument can remain in shell history, so use an environment variable supplied by your secret manager when that matters for your workflow.
+`--stdin` reads up to 64 KiB from standard input and trims trailing newlines. `auth set-token` replaces all saved credentials in the configuration file, including credentials saved by earlier versions. The file uses owner-only permissions. An exported `STRADDLE_API_KEY` takes precedence; the command saves only the token you pass.
 
 Saved credentials live at `~/.config/straddle/config.toml`. Set `STRADDLE_CONFIG` or use `--config` to choose another file. Saves are atomic. A resolvable symlink keeps its link and replaces the target; a dangling or unresolvable link causes the save to fail.
 
