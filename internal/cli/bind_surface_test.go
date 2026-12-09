@@ -1148,11 +1148,13 @@ func TestOverlayEnumAnnotationMatchesContract(t *testing.T) {
 }
 
 func TestFundingEventPaymentsDefaultPagination(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	cases := []struct {
-		name           string
-		args           []string
-		wantPageNumber string
-		wantPageSize   string
+		name                string
+		args                []string
+		wantPageNumber      string
+		wantPageSize        string
+		wantDefaultPageSize string
 	}{
 		{
 			name:           "default invocation uses contract pagination defaults",
@@ -1164,6 +1166,19 @@ func TestFundingEventPaymentsDefaultPagination(t *testing.T) {
 			args:           []string{"--page-number", "2", "--page-size", "25"},
 			wantPageNumber: "2",
 			wantPageSize:   "25",
+		},
+		{
+			name:                "explicit default size omits implicit page size",
+			args:                []string{"--default-page-size", "25"},
+			wantPageNumber:      "1",
+			wantDefaultPageSize: "25",
+		},
+		{
+			name:                "both explicit sizes reach the API",
+			args:                []string{"--default-page-size", "25", "--page-size", "50"},
+			wantPageNumber:      "1",
+			wantDefaultPageSize: "25",
+			wantPageSize:        "50",
 		},
 		{
 			name:           "all flag starts at page 1 with default page size 100",
@@ -1194,7 +1209,10 @@ func TestFundingEventPaymentsDefaultPagination(t *testing.T) {
 			if got := capturedQuery.Get("page_number"); got != tc.wantPageNumber {
 				t.Errorf("page_number = %q, want %q (raw=%q)", got, tc.wantPageNumber, capturedQuery.Encode())
 			}
-			if got := capturedQuery.Get("page_size"); got != tc.wantPageSize {
+			if got := capturedQuery.Get("default_page_size"); got != tc.wantDefaultPageSize {
+				t.Errorf("default_page_size = %q, want %q", got, tc.wantDefaultPageSize)
+			}
+			if got := capturedQuery.Get("page_size"); got != tc.wantPageSize || capturedQuery.Has("page_size") != (tc.wantPageSize != "") {
 				t.Errorf("page_size = %q, want %q (raw=%q)", got, tc.wantPageSize, capturedQuery.Encode())
 			}
 		})
@@ -1202,6 +1220,7 @@ func TestFundingEventPaymentsDefaultPagination(t *testing.T) {
 }
 
 func TestPaginationQueryFlagsWithoutDefaultsDoNotEmitZero(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	s := surface.Surface{
 		Endpoint:    "widgets.list",
 		OperationID: "listWidgets",
