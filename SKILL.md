@@ -280,6 +280,14 @@ timeout 120 straddle events tail --consumer agent-$(date +%s) --from-now --accou
 
 Start the tail before creating the charge: a new consumer with `--from-now` begins at the newest event. Each NDJSON line is `{offset, timestamp, event_type, payload}`; `payload` is the webhook body. Stopping with SIGINT or SIGTERM commits what was printed, so rerunning with the same `--consumer` resumes without duplicates.
 
+### Test a webhook receiver
+
+```bash
+straddle webhook fire http://localhost:3000/webhooks --duplicate --invalid-signature --agent
+```
+
+Send signed `paykey.review`, `paykey.active`, `charge.paid`, `charge.reversed`, and `payout.paid` events that share one account, customer, paykey, charge, and payout; `--event` picks a subset and its order. `--duplicate` expects 2xx again on a redelivery with the same message ID and `event_id`; `--invalid-signature` expects 4xx for a tampered signature. Add `--format fifo` for a FIFO endpoint (one ordered batch, `svix-*` headers). The secret comes from `STRADDLE_WEBHOOK_SECRET`, or stdin with `--secret-stdin`, and is never printed. The URL must be HTTPS, or HTTP on a loopback host. The result has `ok`, `passed`, `failed`, and one `deliveries` entry per check; the command exits non-zero when any check fails.
+
 ### Call a newly published endpoint
 
 ```bash
