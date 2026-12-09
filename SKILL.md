@@ -263,6 +263,14 @@ straddle sandbox outcomes --json
 
 Look up the exact sandbox_outcome value to pass on a create call to force paid, failed, or reversed in tests.
 
+### Seed an empty Sandbox account
+
+```bash
+straddle sandbox seed --agent
+```
+
+Create a verified and a review customer, an active and a rejected paykey, a paid charge, a charge that fails with R01, and a payout (`sandbox_outcome: paid`), then run `straddle sync` before `pipeline`, `returns`, `reconcile`, or `review-queue`. Sandbox processes charges asynchronously within a few minutes; re-running with the same `--seed-key` reuses the fixtures and shows their current statuses. The command writes only to Sandbox or a local test server, even with `--yes`.
+
 ### Watch a Sandbox payment's notifications
 
 ```bash
