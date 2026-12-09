@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // doctorSetup creates an isolated config + environment for a doctor run.
@@ -537,8 +538,8 @@ func TestDoctorReachabilityProbeBypassesCache(t *testing.T) {
 
 // TestDoctorReportsUnreachableWhenEndpointDownWithWarmCache is the
 // false-positive regression: the on-disk response cache for "/" is warmed
-// by a prior request (e.g. `straddle api GET /`), the endpoint is then
-// killed, and doctor must report "unreachable" — not "reachable" from the
+// by the default client. The endpoint is then stopped, and doctor must
+// report "unreachable" rather than reporting "reachable" from the
 // cached body. Before the fix, doctor's probe was served from the cache and
 // reported "reachable" while the endpoint refused connections.
 func TestDoctorReportsUnreachableWhenEndpointDownWithWarmCache(t *testing.T) {
@@ -555,15 +556,20 @@ func TestDoctorReportsUnreachableWhenEndpointDownWithWarmCache(t *testing.T) {
 	defer server.Close()
 	t.Setenv("STRADDLE_BASE_URL", server.URL)
 
-	// Warm the on-disk response cache for "/" via the raw API passthrough —
-	// the alternative cache-warming route identified in the bug report. The
-	// passthrough uses the standard cached client (NoCache defaults to
-	// false), so this GET writes the cache entry doctor's probe would read.
-	if _, _, err := runDoctor(t, []string{"api", "GET", "/"}); err != nil {
-		t.Fatalf("api GET / to warm cache: %v", err)
+	// Warm the on-disk response cache for "/" directly via the default
+	// client because raw `api get` no longer writes to the HTTP disk cache.
+	warmClient, err := (&rootFlags{timeout: 30 * time.Second}).newClient()
+	if err != nil {
+		t.Fatalf("newClient to warm cache: %v", err)
+	}
+	if _, err := warmClient.Get("/", nil); err != nil {
+		t.Fatalf("warmClient.Get(/): %v", err)
 	}
 	if got := requests.Load(); got != 1 {
 		t.Fatalf("cache warm: server requests = %d, want 1", got)
+	}
+	if files := httpCacheFiles(t); len(files) == 0 {
+		t.Fatal("cache warm did not write HTTP cache file for /")
 	}
 
 	// Kill the server: the endpoint is now completely unreachable.
@@ -604,16 +610,23 @@ func TestDoctorFailOnErrorTripsWhenEndpointDownWithWarmCache(t *testing.T) {
 	defer server.Close()
 	t.Setenv("STRADDLE_BASE_URL", server.URL)
 
-	// Warm the cache for "/".
-	if _, _, err := runDoctor(t, []string{"api", "GET", "/"}); err != nil {
-		t.Fatalf("api GET / to warm cache: %v", err)
+	// Warm the cache for "/" directly via the default client.
+	warmClient, err := (&rootFlags{timeout: 30 * time.Second}).newClient()
+	if err != nil {
+		t.Fatalf("newClient to warm cache: %v", err)
+	}
+	if _, err := warmClient.Get("/", nil); err != nil {
+		t.Fatalf("warmClient.Get(/): %v", err)
+	}
+	if files := httpCacheFiles(t); len(files) == 0 {
+		t.Fatal("cache warm did not write HTTP cache file for /")
 	}
 
 	// Kill the server.
 	server.Close()
 
 	// doctor --fail-on=error must exit non-zero: the endpoint is unreachable.
-	_, _, err := runDoctor(t, []string{"doctor", "--fail-on=error"})
+	_, _, err = runDoctor(t, []string{"doctor", "--fail-on=error"})
 	if err == nil {
 		t.Fatal("doctor --fail-on=error exited nil with a warm cache and a dead endpoint; expected non-zero")
 	}

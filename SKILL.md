@@ -286,7 +286,7 @@ Use `--all` on paginated list commands. See the authoritative [pagination behavi
 
 ## Auth Setup
 
-Straddle uses a Bearer JWT API key. Set `STRADDLE_API_KEY` or save one with `straddle auth set-token`; set `STRADDLE_ENVIRONMENT=sandbox|production` when you need a non-default environment. Sandbox keys only work against `sandbox.straddle.com` and production keys only work against `production.straddle.com`. The default environment is sandbox so you never hit live money movement by accident. Platform (Embed) integrators declare an integration type once and the CLI then scopes calls to the right embedded account automatically. Platform ID, Organization ID, and Account ID are three different identifiers, do not interchange them.
+Straddle uses a Bearer JWT API key. Set `STRADDLE_API_KEY` or save one via stdin with `straddle auth set-token --stdin`; set `STRADDLE_ENVIRONMENT=sandbox|production` when you need a non-default environment. Sandbox keys only work against `sandbox.straddle.com` and production keys only work against `production.straddle.com`. The default environment is sandbox so you never hit live money movement by accident. Platform (Embed) integrators declare an integration type once and the CLI then scopes calls to the right embedded account automatically. Platform ID, Organization ID, and Account ID are three different identifiers, do not interchange them.
 
 Run `straddle doctor` to verify setup.
 

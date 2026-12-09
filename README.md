@@ -49,7 +49,7 @@ export STRADDLE_ENVIRONMENT=sandbox
 
 Sandbox keys authenticate against `https://sandbox.straddle.com`. Production uses `https://production.straddle.com` and a separate key. The CLI defaults to sandbox; setting the environment explicitly makes the target clear in scripts.
 
-To save a key locally, use `straddle auth set-token`. An exported `STRADDLE_API_KEY` takes precedence over a saved token. See [authentication and configuration](docs/usage.md#configure-authentication) for PowerShell, saved credentials, and configuration paths, or the [API authentication guide](https://docs.straddle.com/api-reference/authentication) for key management.
+To save a key locally without putting it in shell history or process arguments, pipe it to `straddle auth set-token --stdin` (for example, `op read "op://Vault/Straddle/api-key" | straddle auth set-token --stdin`). An exported `STRADDLE_API_KEY` takes precedence over a saved token. See [authentication and configuration](docs/usage.md#configure-authentication) for PowerShell, saved credentials, and configuration paths, or the [API authentication guide](https://docs.straddle.com/api-reference/authentication) for key management.
 
 ## Choose your account context
 

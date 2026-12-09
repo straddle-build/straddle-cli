@@ -285,3 +285,231 @@ func TestCapabilityRequestsLiveListPreservesSyncedParent(t *testing.T) {
 		t.Fatalf("SQL by parent_id after live list: ids=%v err=%v", ids, err)
 	}
 }
+
+func TestCapabilityRequestsListLocalAndOfflineFallbackPaymentTypesOnlyAfterSync(t *testing.T) {
+	const accountID = "550e8400-e29b-41d4-a716-446655440010"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/accounts":
+			_, _ = w.Write([]byte(`{"data":[{"id":"` + accountID + `"}]}`))
+		case "/v1/accounts/" + accountID + "/capability_requests":
+			_, _ = w.Write([]byte(`{"data":[` +
+				`{"id":"cr-chg-only","account_id":"` + accountID + `","category":"payment_type","Type":"charges","status":"active","enable":true,"settings":{"max_amount":10000,"daily_amount":50000,"monthly_amount":100000,"monthly_count":100},"created_at":"2026-01-15T12:00:00Z","updated_at":"2026-01-15T12:00:00Z"},` +
+				`{"id":"cr-pay-only","account_id":"` + accountID + `","category":"payment_type","type":"payouts","status":"in_review","enable":true,"settings":{"max_amount":5000,"daily_amount":25000,"monthly_amount":50000,"monthly_count":50},"created_at":"2026-01-15T12:00:00Z","updated_at":"2026-01-15T12:00:00Z"}` +
+				`],"meta":{"api_request_id":"req-pay-only","api_request_timestamp":"2026-01-15T12:00:00Z","page_number":1,"page_size":100,"max_page_size":1000},"response_type":"array"}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	isolateStoreScopeEnv(t, server.URL)
+
+	if _, stderr, err := runRootForAPITest(t, []string{"--json", "sync", "--resources", "accounts,capability_requests"}, ""); err != nil {
+		t.Fatalf("sync accounts,capability_requests failed: %v\nstderr: %s", err, stderr)
+	}
+
+	stdout, stderr, err := runRootForAPITest(t, []string{
+		"--json", "--data-source", "local", "accounts", "capability-requests", "list", accountID,
+	}, "")
+	if err != nil {
+		t.Fatalf("local capability-requests list failed: %v\nstderr: %s", err, stderr)
+	}
+	meta, results := decodeLocalCapabilityRequestsEnvelope(t, stdout)
+	if got := meta["source"]; got != "local" {
+		t.Errorf("meta.source = %v, want local", got)
+	}
+	if got := meta["reason"]; got != "user_requested" {
+		t.Errorf("meta.reason = %v, want user_requested", got)
+	}
+	if got := meta["resource_type"]; got != "capability_requests" {
+		t.Errorf("meta.resource_type = %v, want capability_requests", got)
+	}
+	if syncedAt, _ := meta["synced_at"].(string); syncedAt == "" {
+		t.Errorf("meta.synced_at is empty; meta=%v", meta)
+	}
+	assertCapabilityRequestIDs(t, results, "cr-chg-only", "cr-pay-only")
+
+	server.Close()
+	fbStdout, fbStderr, fbErr := runRootForAPITest(t, []string{
+		"--json", "--no-cache", "accounts", "capability-requests", "list", accountID,
+	}, "")
+	if fbErr != nil {
+		t.Fatalf("offline fallback capability-requests list failed: %v\nstderr: %s", fbErr, fbStderr)
+	}
+	fbMeta, fbResults := decodeLocalCapabilityRequestsEnvelope(t, fbStdout)
+	if got := fbMeta["source"]; got != "local" {
+		t.Errorf("fallback meta.source = %v, want local", got)
+	}
+	if got := fbMeta["reason"]; got != "api_unreachable" {
+		t.Errorf("fallback meta.reason = %v, want api_unreachable", got)
+	}
+	if got := fbMeta["resource_type"]; got != "capability_requests" {
+		t.Errorf("fallback meta.resource_type = %v, want capability_requests", got)
+	}
+	if syncedAt, _ := fbMeta["synced_at"].(string); syncedAt == "" {
+		t.Errorf("fallback meta.synced_at is empty; meta=%v", fbMeta)
+	}
+	assertCapabilityRequestIDs(t, fbResults, "cr-chg-only", "cr-pay-only")
+}
+
+func TestCapabilityRequestsListMixedAccountsExcludesRealPayments(t *testing.T) {
+	const acctA = "550e8400-e29b-41d4-a716-446655440011"
+	const acctB = "550e8400-e29b-41d4-a716-446655440012"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/accounts":
+			_, _ = w.Write([]byte(`{"data":[{"id":"` + acctA + `"},{"id":"` + acctB + `"}]}`))
+		case "/v1/accounts/" + acctA + "/capability_requests":
+			_, _ = w.Write([]byte(`{"data":[` +
+				`{"id":"cr-a-ind","account_id":"` + acctA + `","category":"customer_type","type":"individuals","status":"active","enable":true},` +
+				`{"id":"cr-a-biz","account_id":"` + acctA + `","category":"customer_type","type":"businesses","status":"in_review","enable":true},` +
+				`{"id":"cr-a-chg","account_id":"` + acctA + `","category":"payment_type","type":"charges","status":"active","enable":true},` +
+				`{"id":"cr-a-pay","account_id":"` + acctA + `","category":"payment_type","type":"payouts","status":"approved","enable":true}` +
+				`]}`))
+		case "/v1/accounts/" + acctB + "/capability_requests":
+			_, _ = w.Write([]byte(`{"data":[` +
+				`{"id":"cr-b-ind","account_id":"` + acctB + `","category":"customer_type","type":"individuals","status":"active","enable":true},` +
+				`{"id":"cr-b-chg","account_id":"` + acctB + `","category":"payment_type","type":"charges","status":"active","enable":true},` +
+				`{"id":"cr-b-pay","account_id":"` + acctB + `","category":"payment_type","type":"payouts","status":"active","enable":true}` +
+				`]}`))
+		case "/v1/charges":
+			_, _ = w.Write([]byte(`{"data":[{"id":"chg-real-1","paykey":"pk_1","amount":10000,"currency":"USD","payment_date":"2026-01-15","status":"paid"}]}`))
+		case "/v1/payouts":
+			_, _ = w.Write([]byte(`{"data":[{"id":"pay-real-1","paykey":"pk_2","amount":5000,"currency":"USD","payment_date":"2026-01-15","status":"paid"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	isolateStoreScopeEnv(t, server.URL)
+
+	if _, stderr, err := runRootForAPITest(t, []string{"--json", "sync", "--resources", "accounts,capability_requests,charges,payouts"}, ""); err != nil {
+		t.Fatalf("sync failed: %v\nstderr: %s", err, stderr)
+	}
+
+	// Seed synthetic payment rows carrying acctA's account_id so the filter is
+	// tested against rows that would otherwise pass the owner check.
+	db, err := store.Open(defaultDBPath("straddle"), testStoreScope(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Upsert("charges", "chg-synth-acct-a", json.RawMessage(`{"id":"chg-synth-acct-a","account_id":"`+acctA+`","paykey":"pk_synth","amount":1234,"payment_date":"2026-01-15","status":"paid"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Upsert("payouts", "pay-synth-acct-a", json.RawMessage(`{"id":"pay-synth-acct-a","parent_id":"`+acctA+`","type":"payouts","paykey":"pk_synth2","amount":4321,"payment_date":"2026-01-15","status":"paid"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	stdout, stderr, err := runRootForAPITest(t, []string{
+		"--json", "--data-source", "local", "accounts", "capability-requests", "list", acctA,
+	}, "")
+	if err != nil {
+		t.Fatalf("local capability-requests list failed: %v\nstderr: %s", err, stderr)
+	}
+	_, results := decodeLocalCapabilityRequestsEnvelope(t, stdout)
+	assertCapabilityRequestIDs(t, results, "cr-a-ind", "cr-a-biz", "cr-a-chg", "cr-a-pay")
+
+	server.Close()
+	fbStdout, fbStderr, fbErr := runRootForAPITest(t, []string{
+		"--json", "--no-cache", "accounts", "capability-requests", "list", acctA,
+	}, "")
+	if fbErr != nil {
+		t.Fatalf("offline fallback capability-requests list failed: %v\nstderr: %s", fbErr, fbStderr)
+	}
+	_, fbResults := decodeLocalCapabilityRequestsEnvelope(t, fbStdout)
+	assertCapabilityRequestIDs(t, fbResults, "cr-a-ind", "cr-a-biz", "cr-a-chg", "cr-a-pay")
+}
+
+func TestCapabilityRequestsSyncThenLiveWriteThroughDeduplicatesPaymentTypes(t *testing.T) {
+	const accountID = "550e8400-e29b-41d4-a716-446655440013"
+	chgStatus := "in_review"
+	payStatus := "in_review"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/accounts":
+			_, _ = w.Write([]byte(`{"data":[{"id":"` + accountID + `"}]}`))
+		case "/v1/accounts/" + accountID + "/capability_requests":
+			_, _ = w.Write([]byte(`{"data":[` +
+				`{"id":"cr-chg-dup","account_id":"` + accountID + `","category":"payment_type","type":"charges","status":"` + chgStatus + `","enable":true},` +
+				`{"id":"cr-pay-dup","account_id":"` + accountID + `","category":"payment_type","type":"payouts","status":"` + payStatus + `","enable":true}` +
+				`]}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	isolateStoreScopeEnv(t, server.URL)
+
+	if _, stderr, err := runRootForAPITest(t, []string{"--json", "sync", "--resources", "accounts,capability_requests"}, ""); err != nil {
+		t.Fatalf("sync failed: %v\nstderr: %s", err, stderr)
+	}
+
+	chgStatus = "active"
+	payStatus = "approved"
+	if _, stderr, err := runRootForAPITest(t, []string{"--json", "--no-cache", "accounts", "capability-requests", "list", accountID}, ""); err != nil {
+		t.Fatalf("live list failed: %v\nstderr: %s", err, stderr)
+	}
+
+	stdout, stderr, err := runRootForAPITest(t, []string{
+		"--json", "--data-source", "local", "accounts", "capability-requests", "list", accountID,
+	}, "")
+	if err != nil {
+		t.Fatalf("local list after live write-through failed: %v\nstderr: %s", err, stderr)
+	}
+	_, results := decodeLocalCapabilityRequestsEnvelope(t, stdout)
+	assertCapabilityRequestIDs(t, results, "cr-chg-dup", "cr-pay-dup")
+	if len(results) != 2 {
+		t.Fatalf("expected 2 deduplicated rows, got %d: %v", len(results), results)
+	}
+	statusByID := map[string]string{}
+	for _, row := range results {
+		id, _ := row["id"].(string)
+		status, _ := row["status"].(string)
+		statusByID[id] = status
+	}
+	if statusByID["cr-chg-dup"] != "active" || statusByID["cr-pay-dup"] != "approved" {
+		t.Fatalf("deduplicated statuses = %v, want cr-chg-dup=active, cr-pay-dup=approved", statusByID)
+	}
+}
+
+func TestCapabilityRequestsListLocalIncludesPaymentTypesAfterWorkflowArchive(t *testing.T) {
+	const accountID = "550e8400-e29b-41d4-a716-446655440014"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/accounts":
+			_, _ = w.Write([]byte(`{"data":[{"id":"` + accountID + `"}]}`))
+		case "/v1/accounts/" + accountID + "/capability_requests":
+			_, _ = w.Write([]byte(`{"data":[` +
+				`{"id":"cr-arch-ind","account_id":"` + accountID + `","category":"customer_type","type":"individuals","status":"active","enable":true},` +
+				`{"id":"cr-arch-chg","account_id":"` + accountID + `","category":"payment_type","type":"charges","status":"active","enable":true},` +
+				`{"id":"cr-arch-pay","account_id":"` + accountID + `","category":"payment_type","type":"payouts","status":"in_review","enable":true}` +
+				`]}`))
+		case "/v1/charges":
+			_, _ = w.Write([]byte(`{"data":[{"id":"chg-arch-real","paykey":"pk_arch","amount":9900,"currency":"USD","payment_date":"2026-01-15","status":"paid"}]}`))
+		case "/v1/payouts":
+			_, _ = w.Write([]byte(`{"data":[{"id":"pay-arch-real","paykey":"pk_arch2","amount":4400,"currency":"USD","payment_date":"2026-01-15","status":"paid"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	isolateStoreScopeEnv(t, server.URL)
+
+	if _, stderr, err := runRootForAPITest(t, []string{"workflow", "archive", "--json"}, ""); err != nil {
+		t.Fatalf("workflow archive failed: %v\nstderr: %s", err, stderr)
+	}
+
+	stdout, stderr, err := runRootForAPITest(t, []string{
+		"--json", "--data-source", "local", "accounts", "capability-requests", "list", accountID,
+	}, "")
+	if err != nil {
+		t.Fatalf("local capability-requests list after archive failed: %v\nstderr: %s", err, stderr)
+	}
+	_, results := decodeLocalCapabilityRequestsEnvelope(t, stdout)
+	assertCapabilityRequestIDs(t, results, "cr-arch-ind", "cr-arch-chg", "cr-arch-pay")
+}

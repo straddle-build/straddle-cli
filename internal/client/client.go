@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/straddle-build/straddle-cli/internal/cliutil"
@@ -35,6 +36,11 @@ const BinaryResponseHeader = "X-Straddle-Binary-Response"
 // bodies routinely contain customer PII, so expired entries must not
 // linger until a later mutation wholesale-invalidates the cache directory.
 const cacheTTL = 5 * time.Minute
+
+// httpCacheVersion namespaces the on-disk HTTP GET cache so upgrades from
+// unversioned v1.1.1 layouts cannot replay stale opaque entries that may
+// hold unmasked PII.
+const httpCacheVersion = "v2"
 
 // userAgentProduct is the product token sent on every outbound request.
 // The Straddle API parses User-Agent as an RFC 9110 product list and
@@ -66,9 +72,12 @@ type Client struct {
 	// The CLI supplies its consent policy; dry runs and read-only calls skip it.
 	ConfirmWrite func(method, targetURL string) error
 	// Version is the CLI version reported in the User-Agent header.
-	Version  string
-	cacheDir string
-	limiter  *cliutil.AdaptiveLimiter
+	Version         string
+	cacheDir        string
+	defaultCacheDir string
+	legacyCacheDir  string
+	legacyCacheOnce sync.Once
+	limiter         *cliutil.AdaptiveLimiter
 }
 
 // APIError carries HTTP status information for structured exit codes.
@@ -108,15 +117,21 @@ func newHTTPClient(timeout time.Duration, jar http.CookieJar) *http.Client {
 }
 
 func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
-	homeDir, _ := os.UserHomeDir()
-	cacheDir := filepath.Join(homeDir, ".cache", "straddle", "http")
+	homeDir, homeErr := os.UserHomeDir()
+	var legacyCacheDir, cacheDir string
+	if homeErr == nil && homeDir != "" {
+		legacyCacheDir = filepath.Join(homeDir, ".cache", "straddle", "http")
+		cacheDir = filepath.Join(legacyCacheDir, httpCacheVersion)
+	}
 	httpClient := newHTTPClient(timeout, nil)
 	c := &Client{
-		BaseURL:    strings.TrimRight(cfg.EffectiveBaseURL(), "/"),
-		Config:     cfg,
-		HTTPClient: httpClient,
-		cacheDir:   cacheDir,
-		limiter:    cliutil.NewAdaptiveLimiter(rateLimit),
+		BaseURL:         strings.TrimRight(cfg.EffectiveBaseURL(), "/"),
+		Config:          cfg,
+		HTTPClient:      httpClient,
+		cacheDir:        cacheDir,
+		defaultCacheDir: cacheDir,
+		legacyCacheDir:  legacyCacheDir,
+		limiter:         cliutil.NewAdaptiveLimiter(rateLimit),
 	}
 	// CheckRedirect re-derives auth on each hop. Go's default replays the
 	// original Authorization header verbatim, which breaks nonce-bound
@@ -210,6 +225,7 @@ func (c *Client) Get(path string, params map[string]string) (json.RawMessage, er
 }
 
 func (c *Client) GetWithHeaders(path string, params map[string]string, headers map[string]string) (json.RawMessage, error) {
+	c.retireLegacyCache()
 	// Check cache for GET requests
 	if !c.NoCache && !c.DryRun && c.cacheDir != "" {
 		if cached, ok := c.readCache(path, params, headers); ok {
@@ -224,6 +240,7 @@ func (c *Client) GetWithHeaders(path string, params map[string]string, headers m
 }
 
 func (c *Client) GetWithValues(path string, query url.Values, headers map[string]string) (json.RawMessage, error) {
+	c.retireLegacyCache()
 	cachePath := path
 	if encodedQuery := query.Encode(); encodedQuery != "" {
 		cachePath += "?" + encodedQuery
@@ -368,10 +385,29 @@ func (c *Client) writeCache(path string, params map[string]string, headers map[s
 // after a mutation cannot return a stale snapshot. Selective per-resource
 // invalidation rejected: cache keys are opaque sha256 hashes.
 func (c *Client) invalidateCache() {
+	c.retireLegacyCache()
 	if c.cacheDir == "" {
 		return
 	}
 	_ = os.RemoveAll(c.cacheDir)
+}
+
+func (c *Client) retireLegacyCache() {
+	if c.DryRun || c.legacyCacheDir == "" || c.cacheDir != c.defaultCacheDir {
+		return
+	}
+	c.legacyCacheOnce.Do(func() {
+		entries, err := os.ReadDir(c.legacyCacheDir)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			if entry.Name() == httpCacheVersion && entry.IsDir() {
+				continue
+			}
+			_ = os.RemoveAll(filepath.Join(c.legacyCacheDir, entry.Name()))
+		}
+	})
 }
 
 func (c *Client) Post(path string, body any) (json.RawMessage, int, error) {
