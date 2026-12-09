@@ -340,9 +340,8 @@ func writeThroughCache(ctx context.Context, resourceType string, data json.RawMe
 }
 
 // resolveLocal reads data from the local SQLite store.
-// Note: local reads return ALL synced data for the resource type. Endpoint-specific
-// filters (query params, path scoping like /teams/{id}/users) are NOT applied locally.
-// The provenance metadata includes "unscoped":true when params were present but not applied.
+// Capability requests honor the account in the endpoint path. Generic lists
+// return the full resource type for the store scope, without API query filters.
 func resolveLocal(ctx context.Context, resourceType string, isList bool, path string, params map[string]string, reason string) (json.RawMessage, DataProvenance, error) {
 	db, err := openStoreForRead(ctx, "straddle")
 	if err != nil {
@@ -361,7 +360,17 @@ func resolveLocal(ctx context.Context, resourceType string, isList bool, path st
 	}
 
 	if isList {
-		raw, err := db.List(resourceType, 0) // 0 = no limit, return all synced data
+		var raw []json.RawMessage
+		if resourceType == "capability_requests" {
+			account, ok := strings.CutPrefix(path, "/v1/accounts/")
+			account, suffixOK := strings.CutSuffix(account, "/capability_requests")
+			if !ok || !suffixOK || account == "" || strings.Contains(account, "/") {
+				return nil, DataProvenance{}, fmt.Errorf("missing capability request account in %q", path)
+			}
+			raw, err = db.ListAccountCapabilityRequests(account)
+		} else {
+			raw, err = db.List(resourceType, 0)
+		}
 		if err != nil {
 			return nil, DataProvenance{}, fmt.Errorf("querying local store: %w", err)
 		}

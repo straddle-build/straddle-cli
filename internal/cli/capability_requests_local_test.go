@@ -70,6 +70,14 @@ func TestCapabilityRequestsListLocalAndOfflineFallbackAfterSync(t *testing.T) {
 	if _, stderr, err := runRootForAPITest(t, []string{"--json", "sync", "--resources", "accounts,capability_requests"}, ""); err != nil {
 		t.Fatalf("sync accounts,capability_requests failed: %v\nstderr: %s", err, stderr)
 	}
+	db, err := store.Open(defaultDBPath("straddle"), testStoreScope(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.UpsertCapabilityRequests(json.RawMessage(`{"id":"other-request","accounts_id":"other-account"}`)); err != nil {
+		t.Fatal(err)
+	}
 
 	stdout, stderr, err := runRootForAPITest(t, []string{
 		"--json", "--data-source", "local", "accounts", "capability-requests", "list", accountID,
@@ -203,4 +211,77 @@ func TestCapabilityRequestsLiveWriteThroughUsesCanonicalKeyAndTypedTable(t *test
 	}
 	_, results := decodeLocalCapabilityRequestsEnvelope(t, localStdout)
 	assertCapabilityRequestIDs(t, results, "cr-ind-1", "cr-biz-2")
+	for _, row := range results {
+		if row["parent_id"] != accountID {
+			t.Errorf("cached request %v lost parent_id", row)
+		}
+	}
+}
+
+func TestCapabilityRequestsListIncludesLegacyWrites(t *testing.T) {
+	const account = "550e8400-e29b-41d4-a716-446655440000"
+	isolateStoreScopeEnv(t, "https://example.invalid")
+	db, err := store.Open(defaultDBPath("straddle"), testStoreScope(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, row := range []struct{ key, id, status string }{
+		{"capability-requests", "legacy", "only"},
+		{"capability-requests", "duplicate", "old"},
+		{"capability_requests", "duplicate", "new"},
+		{"capability_requests", "reverse", "old"},
+		{"capability-requests", "reverse", "new"},
+	} {
+		if err := db.Upsert(row.key, row.id, json.RawMessage(`{"account_id":"`+account+`","id":"`+row.id+`","status":"`+row.status+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stdout, stderr, err := runRootForAPITest(t, []string{"--json", "--data-source", "local", "accounts", "capability-requests", "list", account}, "")
+	if err != nil {
+		t.Fatalf("local list: %v: %s", err, stderr)
+	}
+	_, results := decodeLocalCapabilityRequestsEnvelope(t, stdout)
+	assertCapabilityRequestIDs(t, results, "legacy", "duplicate", "reverse")
+	if len(results) != 3 {
+		t.Fatalf("duplicate requests: %v", results)
+	}
+	for _, row := range results {
+		if row["status"] == "old" {
+			t.Errorf("read stale request %v", row)
+		}
+	}
+}
+
+func TestCapabilityRequestsLiveListPreservesSyncedParent(t *testing.T) {
+	const accountID = "550e8400-e29b-41d4-a716-446655440000"
+	server := capabilityRequestsTestServer(t, accountID)
+	isolateStoreScopeEnv(t, server.URL)
+	if _, stderr, err := runRootForAPITest(t, []string{"--json", "sync", "--resources", "accounts,capability_requests"}, ""); err != nil {
+		t.Fatalf("sync: %v: %s", err, stderr)
+	}
+	if _, stderr, err := runRootForAPITest(t, []string{"--json", "--no-cache", "accounts", "capability-requests", "list", accountID}, ""); err != nil {
+		t.Fatalf("live list after sync: %v: %s", err, stderr)
+	}
+	snapshot, err := store.OpenSnapshot(context.Background(), defaultDBPath("straddle"), testStoreScope(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+	rows, err := snapshot.Query(context.Background(), `SELECT id FROM capability_requests WHERE parent_id = '`+accountID+`' ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil || strings.Join(ids, ",") != "cr-biz-2,cr-ind-1" {
+		t.Fatalf("SQL by parent_id after live list: ids=%v err=%v", ids, err)
+	}
 }

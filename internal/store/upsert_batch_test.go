@@ -434,6 +434,9 @@ func TestUpsertBatch_PopulatesCapabilityRequestsFromAccountID(t *testing.T) {
 	items := []json.RawMessage{
 		json.RawMessage(`{"id": "cr-live-001", "account_id": "acct-live-001"}`),
 		json.RawMessage(`{"id": "cr-live-002", "account_id": "acct-live-001"}`),
+		json.RawMessage(`{"id":"empty","accounts_id":"","account_id":"","parent_id":"acct-live-001"}`),
+		json.RawMessage(`{"id":"null","account_id":null,"parent_id":"acct-live-001"}`),
+		json.RawMessage(`{"id":"missing","parent_id":"acct-live-001"}`),
 	}
 	if _, _, err := s.UpsertBatch("capability_requests", items); err != nil {
 		t.Fatalf("UpsertBatch: %v", err)
