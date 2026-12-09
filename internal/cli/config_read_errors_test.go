@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -139,8 +140,8 @@ func TestAuthSetTokenDoesNotDestroyUnreadableConfig(t *testing.T) {
 	})
 
 	t.Run("unreadable regular file is preserved, not overwritten", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("root bypasses file permissions")
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires unprivileged Unix file permissions")
 		}
 		dir := t.TempDir()
 		path := filepath.Join(dir, "config.toml")
@@ -223,8 +224,8 @@ func TestAuthLogoutDoesNotDestroyUnreadableConfig(t *testing.T) {
 	})
 
 	t.Run("unreadable regular file is preserved, not overwritten", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("root bypasses file permissions")
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires unprivileged Unix file permissions")
 		}
 		dir := t.TempDir()
 		path := filepath.Join(dir, "config.toml")

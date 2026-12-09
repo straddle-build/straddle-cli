@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -41,8 +42,8 @@ func TestLoad_UnreadableConfigReturnsError(t *testing.T) {
 	})
 
 	t.Run("permission-denied regular file", func(t *testing.T) {
-		if os.Geteuid() == 0 {
-			t.Skip("root bypasses file permissions")
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires unprivileged Unix file permissions")
 		}
 		dir := t.TempDir()
 		path := filepath.Join(dir, "config.toml")
@@ -69,7 +70,10 @@ func TestLoad_UnreadableConfigReturnsError(t *testing.T) {
 		if err := os.WriteFile(parentFile, []byte("x"), 0o600); err != nil {
 			t.Fatalf("write parent file: %v", err)
 		}
-		path := filepath.Join(parentFile, "config.toml")
+		path := filepath.Join(parentFile, "missing", "config.toml")
+		if err := checkConfigParent(filepath.Join(parentFile, "config.toml")); err == nil {
+			t.Fatal("regular file accepted as config directory")
+		}
 		cfg, err := Load(path)
 		if err == nil {
 			t.Fatalf("Load() with non-directory parent returned nil error")
