@@ -862,7 +862,7 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 			Method:     method,
 			Path:       path,
 			StatusCode: resp.StatusCode,
-			Body:       cliutil.RedactCredentials(truncateBody(respBody)),
+			Body:       truncateBody(respBody),
 		}
 
 		// Rate limited - adjust adaptive limiter and retry
@@ -1082,8 +1082,10 @@ func maskToken(token string) string {
 
 func truncateBody(b []byte) string {
 	const maxBytes = 4096
-	if len(b) <= maxBytes {
-		return string(b)
+	redacted := cliutil.RedactCredentials(string(b))
+	truncated, ok := cliutil.TruncateUTF8(redacted, maxBytes)
+	if !ok {
+		return truncated
 	}
-	return strings.ToValidUTF8(string(b[:maxBytes]), "") + "..."
+	return truncated + "..."
 }

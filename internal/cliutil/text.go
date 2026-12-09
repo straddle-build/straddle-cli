@@ -8,9 +8,12 @@
 package cliutil
 
 import (
+	"bytes"
+	"encoding/base64"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ParseStoredTime parses timestamps read back from SQLite-backed generated
@@ -71,22 +74,103 @@ func LooksLikeAuthError(msg string) bool {
 	return false
 }
 
-// credPatterns matches credential-shaped substrings (API keys, bearer
-// tokens, key=... query params) for redaction from user-visible output.
-var credPatterns = regexp.MustCompile(`(?i)(sk-[a-zA-Z0-9]{8,}|sk_live_[a-zA-Z0-9]+|Bearer\s+[a-zA-Z0-9._+/=-]+|key=(?:[a-zA-Z0-9._+/=-]|%[0-9a-f]{2})+)`)
+// credPatterns matches credential-shaped substrings for redaction from
+// user-visible output and feedback logs. Branch order matters: Basic/Bearer
+// prefixes and key= query parameters must win before inner token patterns
+// so "Bearer eyJ..." redacts as one "[REDACTED]" rather than "Bearer [REDACTED]".
+const basicValuePattern = `[a-z0-9_*+/=-]+(?:\.[a-z0-9_*+/=-]+)*`
 
-// RedactCredentials strips credential-shaped strings from s without
-// truncating it. Applied to API error bodies at the source so a hostile
-// or misconfigured server cannot reflect a credential back through CLI
-// error output.
-func RedactCredentials(s string) string {
-	return credPatterns.ReplaceAllString(s, "[REDACTED]")
+var credPatterns = regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization\s*:\s*)?\bbasic\s+` + basicValuePattern + `|\bbearer\s+[a-z0-9.*_+/=-]+|key=(?:[a-z0-9.*_+/=-]|%[0-9a-f]{2})+|\bsk_(?:live|test)_[a-z0-9_-]+|\bsk-[a-z0-9]{8,}|\bpk_(?:live|test)_[a-z0-9_*-]+|\bpk1\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*={0,2}|(?-i:\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}={0,2})|\b[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}={0,2}`)
+
+var basicHeaderPrefix = regexp.MustCompile(`(?i)^((?:(?:proxy-)?authorization\s*:\s*)?)basic\s+(` + basicValuePattern + `)$`)
+
+func looksLikeBasicCredential(token string) bool {
+	upperAfterStart := false
+	hasLower := false
+	for i := range len(token) {
+		c := token[i]
+		switch {
+		case c >= '0' && c <= '9':
+			return true
+		case c == '+' || c == '/' || c == '=':
+			return true
+		case c >= 'A' && c <= 'Z':
+			if i > 0 {
+				upperAfterStart = true
+			}
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		}
+	}
+	// Reject plain English words ("auth", "Auth") and all-caps acronyms ("AUTH", "HTTP")
+	// while catching mixed-case base64 tokens.
+	if hasLower && upperAfterStart {
+		return true
+	}
+	// Padded tokens matched '=' above. Unpadded user:pass can look like a word.
+	decoded, err := base64.RawStdEncoding.DecodeString(token)
+	if err != nil || bytes.IndexByte(decoded, ':') < 0 {
+		return false
+	}
+	for _, b := range decoded {
+		if b < ' ' || b > '~' {
+			return false
+		}
+	}
+	return true
 }
 
-// SanitizeErrorBody truncates and strips credential-shaped strings from error output.
-func SanitizeErrorBody(msg string) string {
-	if len(msg) > 200 {
-		msg = msg[:200] + "..."
+// RedactCredentials strips credential-shaped strings from s without
+// truncating it. Applied to API error bodies and feedback at the source so a
+// hostile or misconfigured server cannot reflect a credential back through CLI
+// output.
+func RedactCredentials(s string) string {
+	return credPatterns.ReplaceAllStringFunc(s, func(match string) string {
+		if m := basicHeaderPrefix.FindStringSubmatch(match); m != nil {
+			headerPrefix, token := m[1], m[2]
+			if headerPrefix == "" && !looksLikeBasicCredential(token) && !credPatterns.MatchString(token) {
+				return match
+			}
+			return headerPrefix + "[REDACTED]"
+		}
+		return "[REDACTED]"
+	})
+}
+
+// TruncateUTF8 caps s at maxBytes on a valid UTF-8 rune boundary and strips any
+// invalid UTF-8 sequences. Returns the resulting string and whether truncation
+// occurred.
+func TruncateUTF8(s string, maxBytes int) (string, bool) {
+	s = strings.ToValidUTF8(s, "")
+	if maxBytes <= 0 {
+		if s == "" {
+			return "", false
+		}
+		return "", true
 	}
-	return RedactCredentials(msg)
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	cut := 0
+	for i := 0; i < len(s); {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if i+size > maxBytes {
+			break
+		}
+		i += size
+		cut = i
+	}
+	return s[:cut], true
+}
+
+// SanitizeErrorBody strips credential-shaped strings from error output before
+// truncating on a valid UTF-8 rune boundary.
+func SanitizeErrorBody(msg string) string {
+	const maxErrorBodyBytes = 200
+	redacted := RedactCredentials(msg)
+	truncated, ok := TruncateUTF8(redacted, maxErrorBodyBytes)
+	if !ok {
+		return truncated
+	}
+	return truncated + "..."
 }
