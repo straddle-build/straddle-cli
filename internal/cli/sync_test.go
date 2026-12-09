@@ -284,3 +284,38 @@ func TestSyncFlatResourceStillEnqueued(t *testing.T) {
 		t.Errorf("sync_summary success = %d, want >= 1\nstdout: %s", summary.Success, res.stdout)
 	}
 }
+
+// TestSyncConcurrentWorkersNoAuthSourceRace verifies that multi-worker sync
+// (--concurrency 4) across multiple top-level resources runs cleanly under the
+// Go race detector with no concurrent writes to Config.AuthSource.
+func TestSyncConcurrentWorkersNoAuthSourceRace(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer test_key" {
+			t.Errorf("request %s Authorization = %q, want Bearer test_key", r.URL.Path, got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	defer server.Close()
+
+	dbPath := filepath.Join(t.TempDir(), "data.db")
+	res := runSyncCommand(t, dbPath, server.URL,
+		"--concurrency", "4",
+		"--resources", "accounts,customers,organizations,paykeys,payments",
+	)
+	if res.err != nil {
+		t.Fatalf("sync returned error %v (exit %d)\nstdout: %s\nstderr: %s",
+			res.err, res.exitCode, res.stdout, res.stderr)
+	}
+	if res.exitCode != 0 {
+		t.Errorf("exitCode = %d, want 0\nstdout: %s\nstderr: %s", res.exitCode, res.stdout, res.stderr)
+	}
+	summary := parseSyncSummary(t, res.stdout)
+	if summary.Errored != 0 {
+		t.Errorf("sync_summary errored = %d, want 0\nstdout: %s", summary.Errored, res.stdout)
+	}
+	if summary.Success < 5 {
+		t.Errorf("sync_summary success = %d, want >= 5\nstdout: %s", summary.Success, res.stdout)
+	}
+}
