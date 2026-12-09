@@ -534,7 +534,7 @@ func classifyAPIError(err error, flags *rootFlags) error {
 			"\n      Run 'straddle doctor' to check auth status."+
 			"\n      Response: "+cliutil.SanitizeErrorBody(msg), err))
 	case strings.Contains(msg, "HTTP 401"):
-		return authErr(fmt.Errorf("%w\nhint: check your token. Set it with: straddle auth set-token <token>"+
+		return authErr(fmt.Errorf("%w\nhint: check your token. Set it with: straddle auth set-token --stdin"+
 			"\n      or: export STRADDLE_API_KEY=<your-token>"+
 			"\n      Get a key at: https://dashboard.straddle.com"+
 			"\n      Run 'straddle doctor' to check auth status.", err))
