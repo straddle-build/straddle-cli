@@ -70,6 +70,10 @@ func runAPIPassthrough(cmd *cobra.Command, flags *rootFlags, method string, args
 	if err != nil {
 		return err
 	}
+	// Raw passthrough reads carry no resource metadata and can hit /unmask,
+	// /unmasked, or /reveal paths, so disable HTTP disk caching unconditionally
+	// rather than maintaining a path list.
+	c.NoCache = true
 
 	data, status, err := callRawAPI(c, method, path, params, headers, body)
 	if err != nil {
