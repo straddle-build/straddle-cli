@@ -36,7 +36,7 @@ var wantSeedFixtures = []struct {
 	{"paykey_active", "paykey", "/v1/bridge/bank_account", "active", "active"},
 	{"paykey_rejected", "paykey", "/v1/bridge/bank_account", "rejected", "rejected"},
 	{"charge_paid", "charge", "/v1/charges", "paid", "created"},
-	{"charge_returned", "charge", "/v1/charges", "reversed_insufficient_funds", "created"},
+	{"charge_returned", "charge", "/v1/charges", "failed_insufficient_funds", "created"},
 	{"payout_paid", "payout", "/v1/payouts", "paid", "created"},
 }
 

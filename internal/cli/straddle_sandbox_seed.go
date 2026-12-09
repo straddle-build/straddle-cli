@@ -104,8 +104,10 @@ func newSandboxSeedCmd(flags *rootFlags) *cobra.Command {
 			"  paykey_rejected    paykey for customer_verified, sandbox_outcome rejected\n" +
 			"  charge_paid        charge on paykey_active, sandbox_outcome paid\n" +
 			"  charge_returned    charge on paykey_active, sandbox_outcome\n" +
-			"                     reversed_insufficient_funds (R01, keeps the paykey active)\n" +
+			"                     failed_insufficient_funds (R01, keeps the paykey active)\n" +
 			"  payout_paid        payout on paykey_active, sandbox_outcome paid\n\n" +
+			"Sandbox moves new payments to their outcomes asynchronously, usually within\n" +
+			"1-2 minutes. Run seed again to see their current statuses.\n\n" +
 			"Every fixture's external_id comes from --seed-key. Running seed again with\n" +
 			"the same key finds the existing fixtures by external_id and reuses them, so\n" +
 			"it never creates duplicates, with or without --idempotent. A run that stops\n" +
@@ -259,7 +261,7 @@ func (s *sandboxSeeder) run() error {
 		amount   int
 	}{
 		{"charge_paid", seedCharge, "paid", 10000},
-		{"charge_returned", seedCharge, "reversed_insufficient_funds", 2500},
+		{"charge_returned", seedCharge, "failed_insufficient_funds", 2500},
 		{"payout_paid", seedPayout, "paid", 5000},
 	} {
 		if err := s.ensurePayment(payment.name, payment.resource, payment.outcome, payment.amount, active.Paykey); err != nil {
@@ -404,7 +406,10 @@ func printSeedReport(cmd *cobra.Command, flags *rootFlags, report seedReport) er
 	if err := flags.printTable(cmd, []string{"FIXTURE", "OUTCOME", "STATE", "STATUS", "ID"}, rows); err != nil {
 		return err
 	}
-	fmt.Fprintln(w, "\nSandbox moves simulated payments about once a minute. charge_returned is paid first, then reversed with R01.")
+	fmt.Fprintln(w, "\nSandbox moves new payments to their outcomes asynchronously, usually within 1-2 minutes.")
+	fmt.Fprintln(w, "STATUS is each fixture's status now; run seed again later to see updated statuses.")
+	fmt.Fprintln(w, "reconcile matches payments to funding events. To simulate one, run")
+	fmt.Fprintln(w, "'straddle funding-events create --funding-event-job-type charges'; it applies to the whole account.")
 	fmt.Fprintln(w, "\nNext steps:")
 	for _, step := range report.NextSteps {
 		fmt.Fprintf(w, "  %s\n", step)
