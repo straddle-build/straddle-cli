@@ -1307,3 +1307,187 @@ func TestAllPageSizeCommandsSendDefaultOneAndHundred(t *testing.T) {
 		t.Fatal("expected at least one command with --page-size")
 	}
 }
+
+func TestBindSurfacePositionalArgCount(t *testing.T) {
+	cases := []struct {
+		name         string
+		path         string
+		pathParams   []string
+		args         []string
+		wantErr      string
+		wantExitCode int
+		wantPath     string
+	}{
+		{
+			name:     "zero path params accepts zero args",
+			path:     "/v1/widgets",
+			wantPath: "/v1/widgets",
+		},
+		{
+			name:         "zero path params rejects one extra arg",
+			path:         "/v1/widgets",
+			args:         []string{"extra-1"},
+			wantErr:      "too many arguments: expected 0, got 1",
+			wantExitCode: 2,
+		},
+		{
+			name:       "one path param accepts exact arg",
+			path:       "/v1/widgets/{id}",
+			pathParams: []string{"id"},
+			args:       []string{"id1"},
+			wantPath:   "/v1/widgets/id1",
+		},
+		{
+			name:         "one path param rejects missing arg",
+			path:         "/v1/widgets/{id}",
+			pathParams:   []string{"id"},
+			wantErr:      "id is required",
+			wantExitCode: 2,
+		},
+		{
+			name:         "one path param rejects two args",
+			path:         "/v1/widgets/{id}",
+			pathParams:   []string{"id"},
+			args:         []string{"id1", "id2"},
+			wantErr:      "too many arguments: expected 1, got 2",
+			wantExitCode: 2,
+		},
+		{
+			name:       "two path params accepts exact args",
+			path:       "/v1/orgs/{org_id}/widgets/{widget_id}",
+			pathParams: []string{"org_id", "widget_id"},
+			args:       []string{"org-1", "w-1"},
+			wantPath:   "/v1/orgs/org-1/widgets/w-1",
+		},
+		{
+			name:         "two path params rejects missing second arg",
+			path:         "/v1/orgs/{org_id}/widgets/{widget_id}",
+			pathParams:   []string{"org_id", "widget_id"},
+			args:         []string{"org-1"},
+			wantErr:      "widget_id is required",
+			wantExitCode: 2,
+		},
+		{
+			name:         "two path params rejects three args",
+			path:         "/v1/orgs/{org_id}/widgets/{widget_id}",
+			pathParams:   []string{"org_id", "widget_id"},
+			args:         []string{"org-1", "w-1", "extra-1"},
+			wantErr:      "too many arguments: expected 2, got 3",
+			wantExitCode: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int64
+			var capturedPath string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				capturedPath = r.URL.Path
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":{"id":"ok"}}`))
+			}))
+			defer server.Close()
+			isolateSurfaceConfig(t, server.URL)
+
+			s := surface.Surface{
+				Endpoint:    "widgets.get",
+				OperationID: "getWidget",
+				Method:      http.MethodGet,
+				Path:        tc.path,
+				PathParams:  tc.pathParams,
+			}
+			_, _, err := runSurfaceCommand(t, s, tc.args, "")
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("error = %v, want %q", err, tc.wantErr)
+				}
+				if got := ExitCode(err); got != tc.wantExitCode {
+					t.Fatalf("ExitCode(err) = %d, want %d", got, tc.wantExitCode)
+				}
+				if got := requests.Load(); got != 0 {
+					t.Fatalf("HTTP requests = %d, want 0", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("HTTP requests = %d, want 1", got)
+			}
+			if capturedPath != tc.wantPath {
+				t.Fatalf("path = %q, want %q", capturedPath, tc.wantPath)
+			}
+		})
+	}
+}
+
+func TestGeneratedCommandsRejectExtraPositionalArgs(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "read command missing arg baseline",
+			args:    []string{"linked-bank-accounts", "get", "--agent"},
+			wantErr: "linked_bank_account_id is required",
+		},
+		{
+			name:    "read command extra arg",
+			args:    []string{"linked-bank-accounts", "get", "id1", "id2", "--agent"},
+			wantErr: "too many arguments: expected 1, got 2",
+		},
+		{
+			name:    "read command extra arg in dry-run agent mode",
+			args:    []string{"linked-bank-accounts", "get", "id1", "id2", "--dry-run", "--agent"},
+			wantErr: "too many arguments: expected 1, got 2",
+		},
+		{
+			name:    "zero path param list command extra arg",
+			args:    []string{"customers", "list", "extra1", "--agent"},
+			wantErr: "too many arguments: expected 0, got 1",
+		},
+		{
+			name:    "mutating charges cancel command extra arg",
+			args:    []string{"charges", "cancel", "charge", "chg_1", "chg_2", "--yes", "--agent"},
+			wantErr: "too many arguments: expected 1, got 2",
+		},
+		{
+			name:    "mutating customers delete command extra arg",
+			args:    []string{"customers", "delete", "cust_1", "cust_2", "--yes", "--agent"},
+			wantErr: "too many arguments: expected 1, got 2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":{"id":"ok"}}`))
+			}))
+			defer server.Close()
+			isolateSurfaceConfig(t, server.URL)
+
+			stdout, stderr, err := runRootForAPITest(t, tc.args, "")
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+			if got := ExitCode(err); got != 2 {
+				t.Fatalf("ExitCode(err) = %d, want 2", got)
+			}
+			if stdout != "" {
+				t.Fatalf("stdout = %q, want empty", stdout)
+			}
+			if !strings.Contains(stderr, tc.wantErr) {
+				t.Fatalf("stderr = %q, want it to contain %q", stderr, tc.wantErr)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Fatalf("HTTP requests = %d, want 0", got)
+			}
+		})
+	}
+}
