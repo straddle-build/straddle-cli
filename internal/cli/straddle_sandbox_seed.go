@@ -43,6 +43,7 @@ var (
 // for fiction, and 021000021 with account 123456789 is the Sandbox test bank.
 const (
 	seedDeviceIP      = "192.0.2.1"
+	seedRevealPath    = "/v1/paykeys/{id}/reveal"
 	seedRoutingNumber = "021000021"
 )
 
@@ -219,19 +220,19 @@ func guardSandboxClient(c *client.Client) {
 // operation seed can send, so a missing account fails before any request.
 func seedAccountHeaders(cmd *cobra.Command, integrationType, account string) (map[string]map[string]string, error) {
 	headers := map[string]map[string]string{}
-	for _, resource := range []seedResource{seedCustomer, seedPaykey, seedCharge, seedPayout} {
-		for _, op := range []struct{ method, path string }{
-			{http.MethodGet, resource.listPath},
-			{http.MethodPost, resource.createPath},
-		} {
-			decision := straddleacct.Classify(op.path, op.method, integrationType, acceptsAccountHeader(op.path, op.method))
-			value, send, err := straddleacct.Resolve(decision, "", false, account)
-			if err != nil {
-				return nil, accountPolicyErr(cmd, err)
-			}
-			if send {
-				headers[op.method+" "+op.path] = map[string]string{straddleacct.Header: value}
-			}
+	for _, op := range []struct{ method, path string }{
+		{http.MethodGet, seedCustomer.listPath}, {http.MethodPost, seedCustomer.createPath},
+		{http.MethodGet, seedPaykey.listPath}, {http.MethodPost, seedPaykey.createPath},
+		{http.MethodGet, seedRevealPath}, {http.MethodGet, seedCharge.listPath},
+		{http.MethodPost, seedCharge.createPath}, {http.MethodPost, seedPayout.createPath},
+	} {
+		decision := straddleacct.Classify(op.path, op.method, integrationType, acceptsAccountHeader(op.path, op.method))
+		value, send, err := straddleacct.Resolve(decision, "", false, account)
+		if err != nil {
+			return nil, accountPolicyErr(cmd, err)
+		}
+		if send {
+			headers[op.method+" "+op.path] = map[string]string{straddleacct.Header: value}
 		}
 	}
 	return headers, nil
@@ -264,7 +265,7 @@ func (s *sandboxSeeder) run() error {
 		{"charge_returned", seedCharge, "failed_insufficient_funds", 2500},
 		{"payout_paid", seedPayout, "paid", 5000},
 	} {
-		if err := s.ensurePayment(payment.name, payment.resource, payment.outcome, payment.amount, active.Paykey); err != nil {
+		if err := s.ensurePayment(payment.name, payment.resource, payment.outcome, payment.amount, &active); err != nil {
 			return err
 		}
 	}
@@ -293,9 +294,25 @@ func (s *sandboxSeeder) ensurePaykey(name, outcome, customerID, accountNumber st
 	})
 }
 
-func (s *sandboxSeeder) ensurePayment(name string, resource seedResource, outcome string, amount int, paykey string) error {
+func (s *sandboxSeeder) ensurePayment(name string, resource seedResource, outcome string, amount int, active *seedItem) error {
+	if _, found, err := s.reuse(name, resource, outcome, map[string]string{"external_id": s.externalID(name)}); err != nil || found {
+		return err
+	}
+	if active.Paykey == "" && !s.dryRun {
+		raw, err := s.client.GetWithHeaders("/v1/paykeys/"+url.PathEscape(active.ID)+"/reveal", nil, s.headers["GET "+seedRevealPath])
+		if err != nil {
+			return seedStepErr(name, err)
+		}
+		var revealed struct {
+			Data seedItem `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &revealed); err != nil || revealed.Data.Paykey == "" {
+			return seedStepErr(name, errors.New("paykey reveal response has no usable data.paykey"))
+		}
+		active.Paykey = revealed.Data.Paykey
+	}
 	body := map[string]any{
-		"paykey":       paykey,
+		"paykey":       active.Paykey,
 		"amount":       amount,
 		"currency":     "USD",
 		"description":  "Sandbox seed " + name,
@@ -307,7 +324,7 @@ func (s *sandboxSeeder) ensurePayment(name string, resource seedResource, outcom
 		body["consent_type"] = "internet"
 		body["config"] = map[string]any{"balance_check": "disabled", "sandbox_outcome": outcome}
 	}
-	_, err := s.ensure(name, resource, outcome, map[string]string{"external_id": s.externalID(name)}, body)
+	_, err := s.create(name, resource, outcome, body)
 	return err
 }
 
@@ -315,26 +332,39 @@ func (s *sandboxSeeder) ensurePayment(name string, resource seedResource, outcom
 // creates it. Every create goes through the client, which sends one
 // Idempotency-Key for all of its retries.
 func (s *sandboxSeeder) ensure(name string, resource seedResource, outcome string, lookup map[string]string, body map[string]any) (seedItem, error) {
+	if item, found, err := s.reuse(name, resource, outcome, lookup); err != nil || found {
+		return item, err
+	}
+	return s.create(name, resource, outcome, body)
+}
+
+func (s *sandboxSeeder) reuse(name string, resource seedResource, outcome string, lookup map[string]string) (seedItem, bool, error) {
 	externalID := s.externalID(name)
 	raw, err := s.client.GetWithHeaders(resource.listPath, lookup, s.headers[http.MethodGet+" "+resource.listPath])
 	if err != nil {
-		return seedItem{}, seedStepErr(name, err)
+		return seedItem{}, false, seedStepErr(name, err)
 	}
 	var page struct {
 		Data []seedItem `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &page); err != nil {
-		return seedItem{}, seedStepErr(name, fmt.Errorf("decoding GET %s response: %w", resource.listPath, err))
+		return seedItem{}, false, seedStepErr(name, fmt.Errorf("decoding GET %s response: %w", resource.listPath, err))
 	}
 	for _, item := range page.Data {
 		if item.ExternalID == externalID {
 			s.record(name, resource, outcome, externalID, item, seedStateReused)
-			return item, nil
+			item.Paykey = "" // List responses mask this value; it cannot authorize a payment.
+			return item, true, nil
 		}
 	}
+	return seedItem{}, false, nil
+}
+
+func (s *sandboxSeeder) create(name string, resource seedResource, outcome string, body map[string]any) (seedItem, error) {
+	externalID := s.externalID(name)
 
 	body["external_id"] = externalID
-	raw, _, err = s.client.PostWithHeaders(resource.createPath, body, s.headers[http.MethodPost+" "+resource.createPath])
+	raw, _, err := s.client.PostWithHeaders(resource.createPath, body, s.headers[http.MethodPost+" "+resource.createPath])
 	if err != nil {
 		return seedItem{}, seedStepErr(name, err)
 	}
@@ -386,7 +416,7 @@ func seedStepErr(name string, err error) error {
 // --account is carried over so they read the same account's data.
 func seedNextSteps(cmd *cobra.Command, flags *rootFlags) []string {
 	suffix := ""
-	if cmd.Flags().Changed("account") {
+	if cmd.Flags().Changed("account") && flags.straddleAccount != "" {
 		suffix = " --account " + flags.straddleAccount
 	}
 	steps := []string{"sync", "pipeline", "returns", "reconcile", "review-queue"}

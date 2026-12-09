@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -86,6 +87,22 @@ func (f *fakeSandbox) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.calls = append(f.calls, seedCall{method: r.Method, path: r.URL.Path, query: r.URL.Query(), header: r.Header.Clone(), body: body})
 	query := r.URL.Query()
+	if r.Method == http.MethodGet {
+		for _, pk := range f.records["paykeys"] {
+			if r.URL.Path == fmt.Sprintf("/v1/paykeys/%s/reveal", pk["id"]) {
+				writeSandboxJSON(w, http.StatusOK, map[string]any{"data": pk})
+				return
+			}
+		}
+	}
+	if r.Method == http.MethodPost && (r.URL.Path == "/v1/charges" || r.URL.Path == "/v1/payouts") {
+		if !slices.ContainsFunc(f.records["paykeys"], func(pk map[string]any) bool {
+			return pk["status"] == "active" && pk["paykey"] == body["paykey"]
+		}) {
+			http.Error(w, "invalid paykey", http.StatusBadRequest)
+			return
+		}
+	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /v1/customers":
 		f.list(w, "customers", "external_id", query.Get("external_id"))
@@ -115,6 +132,10 @@ func (f *fakeSandbox) list(w http.ResponseWriter, collection, field, value strin
 	data := []map[string]any{}
 	for _, record := range f.records[collection] {
 		if fmt.Sprint(record[field]) == value {
+			if collection == "paykeys" {
+				record = maps.Clone(record)
+				record["paykey"] = "****masked"
+			}
 			data = append(data, record)
 		}
 	}
@@ -176,6 +197,40 @@ func runSandboxSeed(t *testing.T, args ...string) (seedReport, error) {
 		t.Fatalf("sandbox seed output is not a report: %v\n%s", decodeErr, stdout)
 	}
 	return report, nil
+}
+
+func TestSandboxSeedResumesMissingPayments(t *testing.T) {
+	fake := seedTestEnv(t, straddleacct.Context{IntegrationType: straddleacct.TypeSaaS, CurrentAccount: seedTestAccount})
+	first, err := runSandboxSeed(t, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	delete(fake.records, "payments")
+	fake.calls = nil
+	fake.mu.Unlock()
+	for _, mode := range []string{"--json", "--agent"} {
+		start := len(fake.snapshot())
+		stdout, stderr, err := runRootForAPITest(t, []string{"sandbox", "seed", mode}, "")
+		if err != nil || strings.Contains(stdout+stderr, "paykey-token-") {
+			t.Fatalf("%s: seed failed or exposed a paykey (error: %v)", mode, err)
+		}
+		reveals, posts := 0, 0
+		for _, call := range fake.snapshot()[start:] {
+			if strings.HasSuffix(call.path, "/reveal") {
+				reveals++
+				if call.header.Get(straddleacct.Header) != seedTestAccount || call.path != "/v1/paykeys/"+first.Fixtures[2].ID+"/reveal" {
+					t.Error("revealed the wrong paykey or account")
+				}
+			}
+			if call.method == http.MethodPost {
+				posts++
+			}
+		}
+		if (mode == "--json" && (reveals != 1 || posts != 3)) || (mode == "--agent" && (reveals != 0 || posts != 0)) {
+			t.Fatalf("%s: got %d reveals and %d creates", mode, reveals, posts)
+		}
+	}
 }
 
 func TestSandboxSeedCreatesEveryFixture(t *testing.T) {
@@ -393,6 +448,7 @@ func TestSandboxSeedAccountScoping(t *testing.T) {
 		wantNextSteps []string
 	}{
 		{name: "direct account sends no header", platform: straddleacct.Context{IntegrationType: straddleacct.TypeAccount}},
+		{name: "empty account omits next step suffix", args: []string{"--account", ""}},
 		{name: "direct account rejects --account", platform: straddleacct.Context{IntegrationType: straddleacct.TypeAccount}, args: []string{"--account", seedTestAccount}, wantErr: "remove --account"},
 		{name: "saas scopes every request", platform: straddleacct.Context{IntegrationType: straddleacct.TypeSaaS, CurrentAccount: seedTestAccount}, scoped: allOperations},
 		{
