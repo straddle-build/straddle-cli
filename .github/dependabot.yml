@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # pflag v1.1.0 appends [=true|false] to every boolean flag in --help, breaking all 73 help golden snapshots.
+      - dependency-name: "github.com/spf13/pflag"
+        versions: [">= 1.1.0"]
     groups:
       go-minor-and-patch:
         patterns:
