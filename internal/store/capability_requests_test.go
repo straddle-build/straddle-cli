@@ -526,4 +526,40 @@ func TestCapabilityRequestUpgradePreservesCollidingSearchHits(t *testing.T) {
 			t.Errorf("search %s for %s: got %s, %v", bucket, marker, hits, err)
 		}
 	}
+	// Regression: insert colliding A ("Aa") then B ("BB") in charges (A takes H,
+	// B probes to H+1); delete A via upgrade, then update B and confirm search
+	// finds only B's new text with zero stale or duplicate hits.
+	path2 := filepath.Join(t.TempDir(), "collision-update.db")
+	s2, err := Open(path2, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct{ id, payload string }{
+		{"Aa", `{"id":"Aa","type":"charges","marker":"misroutedfirst"}`},
+		{"BB", `{"id":"BB","amount":250,"marker":"stalecharge"}`},
+	} {
+		if err := s2.Upsert("charges", row.id, json.RawMessage(row.payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s2.db.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err = Open(path2, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if err := s2.Upsert("charges", "BB", json.RawMessage(`{"id":"BB","amount":300,"marker":"updatedcharge"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if staleHits, err := s2.SearchTyped("charges", "stalecharge", 10); err != nil || len(staleHits) != 0 {
+		t.Errorf("search charges for stalecharge: got %d hits (%s), err=%v; want 0", len(staleHits), staleHits, err)
+	}
+	if freshHits, err := s2.SearchTyped("charges", "updatedcharge", 10); err != nil || len(freshHits) != 1 {
+		t.Errorf("search charges for updatedcharge: got %d hits (%s), err=%v; want 1", len(freshHits), freshHits, err)
+	}
 }

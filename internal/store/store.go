@@ -1051,8 +1051,10 @@ const (
 	misroutedPayoutsPredicate   = misroutedCapabilityHead + `'payouts'` + misroutedCapabilityTail
 )
 
-func deleteFTSRows(ctx context.Context, conn *sql.Conn, scope Scope, resourceType, id string) error {
-	_, err := conn.ExecContext(ctx, `DELETE FROM resources_fts WHERE rowid IN (
+func deleteFTSRows(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, scope Scope, resourceType, id string) error {
+	_, err := q.ExecContext(ctx, `DELETE FROM resources_fts WHERE rowid IN (
 		SELECT rowid FROM resources_fts WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?
 	)`, scope.Environment, scope.Account, resourceType, id)
 	return err
@@ -1158,9 +1160,6 @@ func migrateMisroutedCapabilityRequests(ctx context.Context, conn *sql.Conn) err
 				r.scope.Environment, r.scope.Account, r.id, string(normalized), r.syncedAt, r.updatedAt,
 			); err != nil {
 				return fmt.Errorf("upserting migrated capability request %s: %w", r.id, err)
-			}
-			if err := deleteFTSRows(ctx, conn, r.scope, "capability_requests", r.id); err != nil {
-				return err
 			}
 			if err := indexScopedResource(ctx, conn, r.scope, "capability_requests", r.id, string(normalized)); err != nil {
 				return fmt.Errorf("indexing migrated capability request %s: %w", r.id, err)
@@ -1452,6 +1451,9 @@ func indexScopedResource(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, scope Scope, resourceType, id, data string) error {
+	if err := deleteFTSRows(ctx, q, scope, resourceType, id); err != nil {
+		return err
+	}
 	for rid := scopedFTSRowID(scope, resourceType, id); ; rid++ {
 		var same bool
 		err := q.QueryRowContext(ctx, `SELECT scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?
