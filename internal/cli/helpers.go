@@ -1391,20 +1391,28 @@ func printAutoTable(w io.Writer, items []map[string]any) error {
 		return nil
 	}
 
+	sample := items[0]
+	if len(sample) == 0 && len(items) > 1 {
+		sample = mergeDisplayableFields(items)
+	}
+
 	// Count scalar vs complex fields to decide format
 	scalarCount := 0
-	for _, v := range items[0] {
+	for _, v := range sample {
 		if isCompactScalar(v) {
 			scalarCount++
 		}
 	}
 
 	// Use sectional/card layout for complex items (many fields or nested data)
-	if len(items[0]) > 8 || scalarCount < len(items[0])-2 {
+	if len(sample) > 8 || scalarCount < len(sample)-2 {
 		return printAutoCards(w, items)
 	}
 
-	headers := prioritizeHeaders(items[0])
+	headers := prioritizeHeaders(sample)
+	if len(headers) == 0 {
+		return printAutoCards(w, items)
+	}
 
 	// Limit to 6 columns max for readability
 	if len(headers) > 6 {
@@ -1577,10 +1585,36 @@ func splitCamelCase(s string) []string {
 	return segments
 }
 
+func mergeDisplayableFields(items []map[string]any) map[string]any {
+	merged := make(map[string]any)
+	populated := make(map[string]bool)
+	for _, item := range items {
+		for k, v := range item {
+			if populated[k] {
+				continue
+			}
+			if formatCellValue(v) != "" {
+				merged[k] = v
+				populated[k] = true
+			} else if _, seen := merged[k]; !seen {
+				merged[k] = v
+			}
+		}
+	}
+	return merged
+}
+
 // printAutoCards renders items as labeled cards — one block per item.
 // Used for complex responses with many fields or nested data.
 func printAutoCards(w io.Writer, items []map[string]any) error {
+	if len(items) == 0 {
+		return nil
+	}
+
 	headers := prioritizeAllHeaders(items[0])
+	if len(headers) < 2 && len(items) > 1 {
+		headers = prioritizeAllHeaders(mergeDisplayableFields(items))
+	}
 
 	// Find the longest header for alignment (from fields we'll actually show)
 	maxLen := 0
@@ -1595,31 +1629,46 @@ func printAutoCards(w io.Writer, items []map[string]any) error {
 			fmt.Fprintln(w)
 		}
 
-		// Card header: use first priority field as the card title
+		if len(headers) == 0 {
+			fmt.Fprintln(w, "(no displayable fields)")
+			continue
+		}
+
 		titleVal := formatCellValue(item[headers[0]])
+		secondVal := ""
 		if len(headers) > 1 {
-			secondVal := formatCellValue(item[headers[1]])
-			if secondVal != "" {
-				fmt.Fprintf(w, "%s %s — %s\n", bold(strings.ToUpper(headers[0])), titleVal, secondVal)
-			} else {
-				fmt.Fprintf(w, "%s %s\n", bold(strings.ToUpper(headers[0])), titleVal)
-			}
-		} else {
-			fmt.Fprintf(w, "%s %s\n", bold(strings.ToUpper(headers[0])), titleVal)
+			secondVal = formatCellValue(item[headers[1]])
 		}
 
 		// Remaining fields indented — skip empty, zero, and false values
-		for _, h := range headers[2:] {
-			v := formatCellValue(item[h])
-			if v == "" || v == "false" || v == "0" || v == "[]" || v == "null" {
-				continue
+		var bodyLines []string
+		if len(headers) > 2 {
+			for _, h := range headers[2:] {
+				v := formatCellValue(item[h])
+				if v == "" || v == "false" || v == "0" || v == "[]" || v == "null" {
+					continue
+				}
+				// Multi-line values (nested arrays) start with \n
+				if strings.HasPrefix(v, "\n") {
+					bodyLines = append(bodyLines, fmt.Sprintf("  %s:%s\n", h, v))
+				} else {
+					bodyLines = append(bodyLines, fmt.Sprintf("  %-*s  %s\n", maxLen, h+":", v))
+				}
 			}
-			// Multi-line values (nested arrays) start with \n
-			if strings.HasPrefix(v, "\n") {
-				fmt.Fprintf(w, "  %s:%s\n", h, v)
-			} else {
-				fmt.Fprintf(w, "  %-*s  %s\n", maxLen, h+":", v)
-			}
+		}
+
+		if titleVal == "" && secondVal == "" && len(bodyLines) == 0 {
+			fmt.Fprintln(w, "(no displayable fields)")
+			continue
+		}
+
+		if secondVal != "" {
+			fmt.Fprintf(w, "%s %s — %s\n", bold(strings.ToUpper(headers[0])), titleVal, secondVal)
+		} else {
+			fmt.Fprintf(w, "%s %s\n", bold(strings.ToUpper(headers[0])), titleVal)
+		}
+		for _, line := range bodyLines {
+			fmt.Fprint(w, line)
 		}
 	}
 	return nil
