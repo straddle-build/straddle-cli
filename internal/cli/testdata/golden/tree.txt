@@ -954,6 +954,15 @@ command straddle use-account
   --help type=bool default="false" usage="help for use-account"
 command straddle version
   --help type=bool default="false" usage="help for version"
+command straddle webhook
+  --help type=bool default="false" usage="help for webhook"
+command straddle webhook fire
+  --duplicate type=bool default="false" usage="Redeliver each message with the same message ID and event_id; the receiver must answer 2xx both times"
+  --event type=stringSlice default="[paykey.review,paykey.active,charge.paid,charge.reversed,payout.paid]" usage="Events to send, in order; repeat or comma-separate (choose from paykey.review, paykey.active, charge.paid, charge.reversed, payout.paid)"
+  --format type=string default="standard" usage="Endpoint type: standard (one event per request, webhook-* headers) or fifo (one ordered batch, svix-* headers)"
+  --help type=bool default="false" usage="help for fire"
+  --invalid-signature type=bool default="false" usage="Also send a new message with a tampered signature; the receiver must reject it with 4xx"
+  --secret-stdin type=bool default="false" usage="Read the whsec_ signing secret from stdin instead of STRADDLE_WEBHOOK_SECRET"
 command straddle which
   --help type=bool default="false" usage="help for which"
   --limit type=int default="3" usage="Maximum number of matches to return"
