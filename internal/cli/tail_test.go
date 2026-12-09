@@ -435,3 +435,93 @@ func TestTailSinglePollErrorReturnsNonzero(t *testing.T) {
 		})
 	}
 }
+
+func TestTailHelpExamplesAndEventsTailPointer(t *testing.T) {
+	stdout, _, err := runRootForAPITest(t, []string{"tail", "--help"}, "")
+	if err != nil {
+		t.Fatalf("tail --help returned error: %v", err)
+	}
+
+	if !strings.Contains(stdout, "straddle events tail") {
+		t.Errorf("tail --help must note `straddle events tail`; got:\n%s", stdout)
+	}
+	lower := strings.ToLower(stdout)
+	if !strings.Contains(lower, "webhook") || !strings.Contains(lower, "notification") {
+		t.Errorf("tail --help must mention webhook and notification consumers for events tail; got:\n%s", stdout)
+	}
+
+	known := make(map[string]bool)
+	for _, r := range tailKnownResources() {
+		known[r] = true
+	}
+
+	root := RootCmd()
+	tailCmd, _, err := root.Find([]string{"tail"})
+	if err != nil {
+		t.Fatalf("Find(tail) error: %v", err)
+	}
+	if strings.TrimSpace(tailCmd.Example) == "" {
+		t.Fatal("tail command Example must not be empty")
+	}
+
+	var exampleCount int
+	for _, line := range strings.Split(tailCmd.Example, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Strip any trailing pipeline (e.g. `| jq ...`) before tokenizing.
+		if pipe := strings.Index(line, "|"); pipe >= 0 {
+			line = strings.TrimSpace(line[:pipe])
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "straddle" || fields[1] != "tail" {
+			t.Errorf("unexpected tail example line %q", line)
+			continue
+		}
+		exampleCount++
+
+		var resource string
+		for i := 2; i < len(fields); i++ {
+			tok := fields[i]
+			if tok == "--resource" && i+1 < len(fields) {
+				resource = fields[i+1]
+				break
+			}
+			if strings.HasPrefix(tok, "--resource=") {
+				resource = strings.TrimPrefix(tok, "--resource=")
+				break
+			}
+			if strings.HasPrefix(tok, "-") {
+				// Skip flag value if passed as `--flag value` (for flags taking values).
+				if !strings.Contains(tok, "=") && i+1 < len(fields) && !strings.HasPrefix(fields[i+1], "-") {
+					i++
+				}
+				continue
+			}
+			resource = tok
+			break
+		}
+		if resource == "" {
+			t.Errorf("tail example %q is missing a resource name", line)
+			continue
+		}
+		if !known[resource] {
+			t.Errorf("tail example %q uses resource %q not in tailKnownResources() (%v)", line, resource, tailKnownResources())
+		}
+	}
+	if exampleCount == 0 {
+		t.Fatal("found zero command lines in tail Example")
+	}
+}
+
+func TestTailMissingResourceErrorUsesValidResource(t *testing.T) {
+	isolateAPIConfig(t)
+	_, _, err := runRootForAPITest(t, []string{"tail"}, "")
+	if err == nil {
+		t.Fatal("tail with no resource returned nil error")
+	}
+	if strings.Contains(err.Error(), "messages") {
+		t.Errorf("missing-resource error still mentions nonexistent 'messages': %v", err)
+	}
+}
