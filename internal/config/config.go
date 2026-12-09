@@ -3,6 +3,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -53,6 +54,24 @@ type Config struct {
 	TemplateVars map[string]string `toml:"template_vars,omitempty"`
 }
 
+// Windows can report a missing path when an ancestor is a regular file.
+func checkConfigParent(path string) error {
+	for {
+		dir := filepath.Dir(path)
+		info, err := os.Stat(dir) //nolint:gosec // inspect the parent of the user-selected local config
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("%s is not a directory", dir)
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || dir == path {
+			return err
+		}
+		path = dir
+	}
+}
+
 func Load(configPath string) (*Config, error) {
 	cfg := &Config{
 		BaseURL: "https://{environment}.straddle.com",
@@ -69,9 +88,17 @@ func Load(configPath string) (*Config, error) {
 	}
 	cfg.Path = path
 
-	// Try to load config file
+	// Load config file; tolerate only an absent file so a fresh install
+	// bootstraps with defaults without hiding real read failures.
 	data, err := os.ReadFile(path) //nolint:gosec // user-supplied local config path is the feature
-	if err == nil {
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = checkConfigParent(path)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading config %s: %w", path, err)
+		}
+	} else {
 		if err := toml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("parsing config %s: %w", path, err)
 		}
