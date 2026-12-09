@@ -10,7 +10,7 @@ require (
 	sigs.k8s.io/yaml v1.6.0
 )
 
-require modernc.org/sqlite v1.63.0
+require modernc.org/sqlite v1.64.0
 
 require (
 	github.com/mattn/go-isatty v0.0.24
