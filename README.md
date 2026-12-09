@@ -78,7 +78,21 @@ straddle doctor
 straddle customers list --page-size 1 --data-source live --json
 ```
 
-The list command returns a JSON response from the sandbox API. An empty list is valid when the selected account has no customers. `doctor` reports configuration and connectivity; the authenticated list request confirms that your key can read customers.
+The list command returns a JSON response from the sandbox API. An empty list is valid when the selected account has no customers. `doctor` reports configuration and connectivity but does not confirm that your key works. The authenticated list request does.
+
+To verify the key and see what it can do, add `--verify-auth`:
+
+```sh
+straddle doctor --verify-auth --json
+```
+
+`--verify-auth` sends uncached read-only requests. It reports `auth_verification.status` (`valid`, `invalid`, `wrong_environment`, or `error`) and the `charges`, `payouts`, and `embed` values under `capabilities`. A capability is `null` when the API does not report it. After an HTTP `401` from Sandbox or Production, `doctor` asks the other environment whether it accepts the key, so a `wrong_environment` result names the environment to select.
+
+Every `doctor` run reports `environment_conflict` when `STRADDLE_BASE_URL` sends requests to a different origin than `STRADDLE_ENVIRONMENT` selects. Unset one of the two variables to resolve it. To use `doctor` as a CI check, add `--fail-on` with one of the following levels:
+
+- `error` exits nonzero on any failure, including an environment conflict.
+- `stale` also exits nonzero when the local cache is stale.
+- `warn` also exits nonzero on any warning.
 
 List commands return one page by default. Add `--all` to fetch the remaining pages. Use each command's help to find its filters:
 

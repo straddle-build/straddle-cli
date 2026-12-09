@@ -131,7 +131,7 @@ Manage beneficial owners, control persons, and signers for KYC/KYB.
 
 These are the command families that make this repo more than a direct API wrapper.
 
-- `doctor` — checks config, auth, environment variables, store access, and platform state.
+- `doctor` — checks config, auth presence, environment variables, API reachability, store access, and platform state, and reports a `STRADDLE_BASE_URL` override that conflicts with `STRADDLE_ENVIRONMENT`. `--verify-auth` verifies the key with live read-only requests and reports `charges`, `payouts`, and `embed` capabilities; `--fail-on error|stale|warn` sets the exit gate.
 - `sync` — pulls API data into the local SQLite store for offline search and analysis.
 - `search` — full-text search over synced data, or API search when the resource supports it.
 - `payments` — unified view across charges and payouts for searching/filtering payment activity.

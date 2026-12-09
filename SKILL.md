@@ -304,7 +304,13 @@ Use `--all` on paginated list commands. See the authoritative [pagination behavi
 
 Straddle uses a Bearer JWT API key. Set `STRADDLE_API_KEY` or save one via stdin with `straddle auth set-token --stdin`; set `STRADDLE_ENVIRONMENT=sandbox|production` when you need a non-default environment. Sandbox keys only work against `sandbox.straddle.com` and production keys only work against `production.straddle.com`. The default environment is sandbox so you never hit live money movement by accident. Platform (Embed) integrators declare an integration type once and the CLI then scopes calls to the right embedded account automatically. Platform ID, Organization ID, and Account ID are three different identifiers, do not interchange them.
 
-Run `straddle doctor` to verify setup.
+Run `straddle doctor --verify-auth --agent` to confirm the key authenticates against the selected environment. Plain `doctor` only reports whether a key is present. Read the following fields:
+
+- `auth_verification.status` is `valid`, `invalid`, `wrong_environment` (the key belongs to the other environment, named in `key_origin`), `error`, or `skipped` under `--dry-run`.
+- `capabilities` holds `charges`, `payouts`, and `embed`. `null` means the API did not report the value; do not infer it.
+- `environment_conflict` appears on every `doctor` run when `STRADDLE_BASE_URL` sends requests to a different origin than `STRADDLE_ENVIRONMENT` selects. Unset one of them.
+
+`--fail-on error|stale|warn` exits nonzero at that level or worse; an environment conflict counts as an error.
 
 For credential replacement and precedence behavior, see [Authentication](README.md#authentication).
 
