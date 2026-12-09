@@ -2,7 +2,12 @@
 
 package cli
 
-import "github.com/spf13/cobra"
+import (
+	"errors"
+	"strings"
+
+	"github.com/spf13/cobra"
+)
 
 type requestHeaderFlags struct {
 	correlationID  string
@@ -16,19 +21,27 @@ func (h *requestHeaderFlags) register(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&h.requestID, "request-id", "", "Optional client-generated identifier for tracing one request.")
 }
 
-func (h *requestHeaderFlags) headers() map[string]string {
-	if h.correlationID == "" && h.idempotencyKey == "" && h.requestID == "" {
-		return nil
+func (h *requestHeaderFlags) headers(cmd *cobra.Command) (map[string]string, error) {
+	flags := cmd.Flags()
+	correlation := flags.Changed("correlation-id")
+	idempotency := flags.Changed("idempotency-key")
+	request := flags.Changed("request-id")
+	if !correlation && !idempotency && !request {
+		return nil, nil
 	}
 	headers := make(map[string]string, 3)
-	if h.correlationID != "" {
+	if idempotency {
+		key := strings.TrimSpace(h.idempotencyKey)
+		if key == "" {
+			return nil, usageErr(errors.New("--idempotency-key must not be blank"))
+		}
+		headers["Idempotency-Key"] = key
+	}
+	if correlation {
 		headers["Correlation-Id"] = h.correlationID
 	}
-	if h.idempotencyKey != "" {
-		headers["Idempotency-Key"] = h.idempotencyKey
-	}
-	if h.requestID != "" {
+	if request {
 		headers["Request-Id"] = h.requestID
 	}
-	return headers
+	return headers, nil
 }

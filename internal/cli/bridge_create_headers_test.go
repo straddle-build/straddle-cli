@@ -265,6 +265,52 @@ func TestBridgeCreateHeadersDryRunPreview(t *testing.T) {
 	}
 }
 
+func TestBridgeCreateRejectsBlankIdempotencyKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("sent a request with a blank idempotency key")
+	}))
+	t.Cleanup(server.Close)
+	isolateSurfaceConfig(t, server.URL)
+	args := append([]string{"--json", "bridge", "create-tan", "--idempotency-key= \t "}, bridgeCreateTanRequiredArgs()...)
+	_, _, err := runRootForAPITest(t, args, "")
+	if err == nil || !strings.Contains(err.Error(), "--idempotency-key must not be blank") {
+		t.Fatalf("expected blank idempotency key error, got %v", err)
+	}
+}
+
+func TestBridgeCreateEmptyTracingFlagsOverrideConfig(t *testing.T) {
+	requests := make(chan http.Header, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Header.Clone()
+		_, _ = w.Write([]byte(`{"data":{"id":"created"}}`))
+	}))
+	t.Cleanup(server.Close)
+	isolateSurfaceConfig(t, server.URL)
+	config := "[headers]\nCorrelation-Id = \"configured\"\nRequest-Id = \"configured\"\n"
+	if err := os.WriteFile(os.Getenv("STRADDLE_CONFIG"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := append([]string{"--json", "bridge", "create-speedchex"}, bridgeCreateSpeedchexRequiredArgs()...)
+	for _, want := range []string{"configured", ""} {
+		if want == "" {
+			args = append(args, "--correlation-id=", "--request-id=")
+		}
+		if _, _, err := runRootForAPITest(t, args, ""); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case headers := <-requests:
+			for _, name := range []string{"Correlation-Id", "Request-Id"} {
+				if got := headers.Get(name); got != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+			}
+		default:
+			t.Fatal("no request received")
+		}
+	}
+}
+
 func TestBridgeCreateHeaderFlagParityWithGenerated(t *testing.T) {
 	root := RootCmd()
 	sibling, _, err := root.Find([]string{"bridge", "create-bank-account-paykey"})

@@ -858,6 +858,7 @@ func runSurfaceCommand(t *testing.T, s surface.Surface, args []string, stdin str
 
 func isolateSurfaceConfig(t *testing.T, baseURL string) {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
 	configDir := t.TempDir()
 	t.Setenv("STRADDLE_CONFIG", filepath.Join(configDir, "config.toml"))
 	t.Setenv("STRADDLE_PLATFORM_CONFIG", filepath.Join(configDir, "platform.toml"))

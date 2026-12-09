@@ -29,6 +29,10 @@ func newBridgeCreateTanCmd(flags *rootFlags) *cobra.Command {
 		Example:     "  straddle bridge create-tan --account-type checking",
 		Annotations: map[string]string{"straddle:endpoint": "bridge.create-tan", "straddle:method": "POST", "straddle:path": "/v1/bridge/tan", "straddle:contract": "internal"},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			headers, err := hdr.headers(cmd)
+			if err != nil {
+				return err
+			}
 			if !stdinBody {
 				if !cmd.Flags().Changed("account-type") {
 					return fmt.Errorf("required flag \"%s\" not set", "account-type")
@@ -98,7 +102,7 @@ func newBridgeCreateTanCmd(flags *rootFlags) *cobra.Command {
 					body["tan"] = bodyTan
 				}
 			}
-			data, statusCode, err := c.PostWithParamsAndHeaders(path, params, body, hdr.headers())
+			data, statusCode, err := c.PostWithParamsAndHeaders(path, params, body, headers)
 			if err != nil {
 				return classifyAPIError(err, flags)
 			}

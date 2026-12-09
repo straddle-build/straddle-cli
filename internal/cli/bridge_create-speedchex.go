@@ -27,6 +27,10 @@ func newBridgeCreateSpeedchexCmd(flags *rootFlags) *cobra.Command {
 		Example:     "  straddle bridge create-speedchex --customer-id 550e8400-e29b-41d4-a716-446655440000",
 		Annotations: map[string]string{"straddle:endpoint": "bridge.create-speedchex", "straddle:method": "POST", "straddle:path": "/v1/bridge/speedchex", "straddle:contract": "internal"},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			headers, err := hdr.headers(cmd)
+			if err != nil {
+				return err
+			}
 			if !stdinBody {
 				if !cmd.Flags().Changed("customer-id") {
 					return fmt.Errorf("required flag \"%s\" not set", "customer-id")
@@ -84,7 +88,7 @@ func newBridgeCreateSpeedchexCmd(flags *rootFlags) *cobra.Command {
 					body["speedchex_token"] = bodySpeedchexToken
 				}
 			}
-			data, statusCode, err := c.PostWithParamsAndHeaders(path, params, body, hdr.headers())
+			data, statusCode, err := c.PostWithParamsAndHeaders(path, params, body, headers)
 			if err != nil {
 				return classifyAPIError(err, flags)
 			}
