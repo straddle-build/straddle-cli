@@ -33,12 +33,25 @@ var openFormFile = os.Open
 
 var quoteEscaper = strings.NewReplacer("\\", "\\\\", `"`, "\\\"", "\r", "", "\n", "")
 
+// newBoundary returns a random multipart boundary for one logical request so
+// retries and 307/308 GetBody replays match the copied Content-Type header.
+func newBoundary() string {
+	return multipart.NewWriter(io.Discard).Boundary()
+}
+
 // open returns the streamed body with its exact length and Content-Type.
 // Closing the body closes every opened file; net/http closes request bodies
 // even when the request fails.
 func (m MultipartForm) open() (io.ReadCloser, int64, string, error) {
+	return m.openWithBoundary(newBoundary())
+}
+
+func (m MultipartForm) openWithBoundary(boundary string) (io.ReadCloser, int64, string, error) {
 	var framing bytes.Buffer
 	writer := multipart.NewWriter(&framing)
+	if err := writer.SetBoundary(boundary); err != nil {
+		return nil, 0, "", err
+	}
 	var readers []io.Reader
 	var files []*os.File
 	fail := func(err error) (io.ReadCloser, int64, string, error) {

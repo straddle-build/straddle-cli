@@ -126,36 +126,48 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 	// static auth and freshly-signed for nonce-bound auth.
 	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
-			// Match Go's defaultCheckRedirect: a plain error so Client.Do
-			// returns it through do()'s err != nil branch. ErrUseLastResponse
-			// would cause Do to return the 3xx with nil error, which do()
-			// would then classify as a successful response and hand the HTML
-			// "Moved Permanently" body back to the caller.
-			return errors.New("stopped after 10 redirects")
+			return NonRetryable(errors.New("stopped after 10 redirects"))
 		}
-		// A redirect that downgrades https→http must never carry the
-		// credential: Go's header copier has already run for this hop, and
-		// net/http only considers stripping sensitive headers when the
-		// host changes — so a same-host (or subdomain) downgrade arrives
-		// here with the original Authorization already copied into req.
-		// Delete it regardless of host; plaintext gets no credential.
-		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		prev := via[len(via)-1]
+		if isMutatingVerb(prev.Method) && req.Method != prev.Method {
+			if req.Response != nil {
+				return NonRetryable(fmt.Errorf("refused HTTP %d redirect that would rewrite %s to %s", req.Response.StatusCode, prev.Method, req.Method))
+			}
+			return NonRetryable(fmt.Errorf("refused redirect that would rewrite %s to %s", prev.Method, req.Method))
+		}
+		// Strip Authorization whenever any hop leaves the initial origin or
+		// downgrades from https. net/http copies Authorization onto subdomains,
+		// alternate ports on the same hostname, and same-host https->http hops,
+		// so skipping re-derivation is not enough; delete the copied header.
+		if !redirectAllowsAuth(via, req) {
 			req.Header.Del("Authorization")
 			return nil
 		}
-		// Same-host gate mirrors Go's shouldCopyHeaderOnRedirect: a
-		// cross-domain 3xx (open redirect or partner handoff) must not
-		// receive the auth credential, even though we are inside
-		// CheckRedirect where Go's automatic stripping has already run.
-		// Same-host http→http (loopback mocks) keeps its credential.
-		if req.URL.Host == via[0].URL.Host {
-			if h, err := c.authHeader(); err == nil && h != "" {
-				req.Header.Set("Authorization", h) //nolint:gosec // deliberate: re-derived per hop for nonce-bound schemes; downgrades are rejected above
-			}
+		if h, err := c.authHeader(); err == nil && h != "" {
+			req.Header.Set("Authorization", h) //nolint:gosec // deliberate: re-derived per hop for nonce-bound schemes; cross-origin and https downgrades are stripped above
 		}
 		return nil
 	}
 	return c
+}
+
+func redirectAllowsAuth(via []*http.Request, target *http.Request) bool {
+	origin := via[0].URL
+	allowed := func(u *url.URL) bool {
+		if strings.EqualFold(origin.Scheme, "https") && !strings.EqualFold(u.Scheme, "https") {
+			return false
+		}
+		return strings.EqualFold(u.Host, origin.Host)
+	}
+	if !allowed(target.URL) {
+		return false
+	}
+	for _, hop := range via[1:] {
+		if !allowed(hop.URL) {
+			return false
+		}
+	}
+	return true
 }
 
 // RateLimit returns the current effective rate limit in req/s. Returns 0 if disabled.
@@ -634,6 +646,11 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 	const maxRetries = 3
 	var lastErr error
 
+	formBoundary := ""
+	if isForm {
+		formBoundary = newBoundary()
+	}
+
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		// Proactive rate limiting — wait before sending
 		c.limiter.Wait()
@@ -645,7 +662,7 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 			contentType = "application/json"
 		}
 		if isForm {
-			formReader, length, formType, err := form.open()
+			formReader, length, formType, err := form.openWithBoundary(formBoundary)
 			if err != nil {
 				return nil, 0, fmt.Errorf("opening upload: %w", err)
 			}
@@ -661,6 +678,21 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 		}
 		if isForm {
 			req.ContentLength = contentLength
+			expectedLength := contentLength
+			// http.NewRequest only sets GetBody for in-memory readers. Provide
+			// a fresh streaming reopen with the same boundary so 307/308 hops
+			// replay the upload instead of returning the 3xx unfollowed.
+			req.GetBody = func() (io.ReadCloser, error) {
+				r, length, _, err := form.openWithBoundary(formBoundary)
+				if err != nil {
+					return nil, err
+				}
+				if length != expectedLength {
+					_ = r.Close()
+					return nil, fmt.Errorf("reopening upload: size changed from %d to %d bytes", expectedLength, length)
+				}
+				return r, nil
+			}
 		}
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
@@ -736,8 +768,8 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 			return nil, 0, fmt.Errorf("reading response: %w", err)
 		}
 
-		// Success
-		if resp.StatusCode < 400 {
+		// Only 2xx indicates completion; unfollowed 3xx responses must fail.
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			c.limiter.OnSuccess()
 			if method != http.MethodGet && !c.DryRun {
 				c.invalidateCache()
