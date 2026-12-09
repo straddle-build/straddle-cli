@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -551,6 +552,7 @@ func TestSyncKeepsCapabilityRequestsOutOfPaymentTables(t *testing.T) {
 	if _, stderr, err := runRootForAPITest(t, []string{"--json", "sync", "--resources", "accounts,capability_requests"}, ""); err != nil {
 		t.Fatalf("sync failed: %v\nstderr: %s", err, stderr)
 	}
+	assertFreshCapabilityTables(t, defaultDBPath("straddle"), 3)
 
 	for _, table := range []string{"charges", "payouts"} {
 		sqlOut, stderr, err := runRootForAPITest(t, []string{"--json", "sql", "SELECT id FROM " + table}, "")
@@ -625,6 +627,16 @@ func TestCLICommandsRepairPreExistingMisroutedCapabilityRequests(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	raw, err := sql.Open("sqlite", defaultDBPath("straddle")+"?mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("PRAGMA user_version = 3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	sqlOut, stderr, err := runRootForAPITest(t, []string{"--json", "sql", "SELECT id FROM charges ORDER BY id"}, "")
 	if err != nil {
@@ -647,5 +659,23 @@ func TestCLICommandsRepairPreExistingMisroutedCapabilityRequests(t *testing.T) {
 
 	if _, _, err := runRootForAPITest(t, []string{"--json", "--data-source", "local", "charges", "get", "cr-misrouted-chg"}, ""); err == nil {
 		t.Errorf("charges get cr-misrouted-chg --data-source local succeeded after repair, want not-found")
+	}
+}
+
+func assertFreshCapabilityTables(t *testing.T, path string, want int) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for table, expected := range map[string]int{"capability_requests": want, "charges": 0, "payouts": 0} {
+		var typed, generic int
+		if err := db.QueryRow(`SELECT (SELECT count(*) FROM `+table+`), (SELECT count(*) FROM resources WHERE resource_type = ?)`, table).Scan(&typed, &generic); err != nil {
+			t.Fatal(err)
+		}
+		if typed != expected || generic != expected {
+			t.Errorf("fresh %s: typed=%d generic=%d, want %d each", table, typed, generic, expected)
+		}
 	}
 }

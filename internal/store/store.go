@@ -43,7 +43,7 @@ func IsUUID(s string) bool {
 // shape — adding columns, dropping indexes, changing FTS5 tokenizers —
 // so an older binary refuses to open a newer database rather than silently
 // producing wrong results against a schema it cannot read.
-const StoreSchemaVersion = 3
+const StoreSchemaVersion = 4
 
 const resourcesFTSCreateSQL = `CREATE VIRTUAL TABLE IF NOT EXISTS resources_fts USING fts5(
 	id, resource_type, content, tokenize='porter unicode61'
@@ -809,8 +809,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := migrateScopeColumns(ctx, conn); err != nil {
 			return fmt.Errorf("migrating local store scope: %w", err)
 		}
-		if err := migrateMisroutedCapabilityRequests(ctx, conn); err != nil {
-			return fmt.Errorf("migrating misrouted capability requests: %w", err)
+		if current < 4 {
+			if err := migrateMisroutedCapabilityRequests(ctx, conn); err != nil {
+				return fmt.Errorf("migrating misrouted capability requests: %w", err)
+			}
 		}
 		// Stamp the schema version. On a fresh DB this writes the current
 		// StoreSchemaVersion; on an already-stamped DB this is a no-op
@@ -1028,10 +1030,7 @@ func migrateScopeColumns(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 	for _, r := range indexed {
-		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO resources_fts (rowid, scope_environment, scope_account, id, resource_type, content) VALUES (?, ?, ?, ?, ?, ?)`,
-			scopedFTSRowID(r.scope, r.resourceType, r.id), r.scope.Environment, r.scope.Account, r.id, r.resourceType, r.data,
-		); err != nil {
+		if err := indexScopedResource(ctx, conn, r.scope, r.resourceType, r.id, r.data); err != nil {
 			return fmt.Errorf("rebuilding resources_fts: %w", err)
 		}
 	}
@@ -1053,55 +1052,29 @@ const (
 )
 
 func deleteFTSRows(ctx context.Context, conn *sql.Conn, scope Scope, resourceType, id string) error {
-	rows, err := conn.QueryContext(ctx,
-		`SELECT rowid FROM resources_fts WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?`,
-		scope.Environment, scope.Account, resourceType, id,
-	)
-	if err != nil {
-		return fmt.Errorf("querying FTS rowids for %s/%s: %w", resourceType, id, err)
-	}
-	rowids := []int64{scopedFTSRowID(scope, resourceType, id)}
-	for rows.Next() {
-		var rid int64
-		if err := rows.Scan(&rid); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if rid != rowids[0] {
-			rowids = append(rowids, rid)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	for _, rid := range rowids {
-		if _, err := conn.ExecContext(ctx, `DELETE FROM resources_fts WHERE rowid = ?`, rid); err != nil {
-			return fmt.Errorf("deleting FTS row %d for %s/%s: %w", rid, resourceType, id, err)
-		}
-	}
-	return nil
+	_, err := conn.ExecContext(ctx, `DELETE FROM resources_fts WHERE rowid IN (
+		SELECT rowid FROM resources_fts WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?
+	)`, scope.Environment, scope.Account, resourceType, id)
+	return err
 }
 
 // migrateMisroutedCapabilityRequests repairs pre-upgrade databases where sync's
 // removed discriminator dispatcher wrote type=charges/payouts capability
 // requests into the charges and payouts payment tables.
 func migrateMisroutedCapabilityRequests(ctx context.Context, conn *sql.Conn) error {
-	var hasMisrouted bool
-	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM resources WHERE resource_type IN ('charges', 'payouts') AND `+misroutedResourcesPredicate+`
-	) OR EXISTS (
-		SELECT 1 FROM "charges" WHERE `+misroutedChargesPredicate+`
-	) OR EXISTS (
-		SELECT 1 FROM "payouts" WHERE `+misroutedPayoutsPredicate+`
-	)`).Scan(&hasMisrouted); err != nil {
-		return fmt.Errorf("checking misrouted capability requests: %w", err)
-	}
-	if !hasMisrouted {
-		return nil
+	// Restore missing generic projections first so typed-only requests take
+	// exactly the same winner selection and indexing path as other requests.
+	const restore = `INSERT INTO resources
+		(scope_environment, scope_account, resource_type, id, data, synced_at, updated_at)
+		SELECT scope_environment, scope_account, ?, id, data, synced_at, synced_at FROM `
+	const keepExisting = ` ON CONFLICT(scope_environment, scope_account, resource_type, id) DO NOTHING`
+	for _, source := range []struct{ table, query string }{
+		{"charges", restore + `charges WHERE ` + misroutedChargesPredicate + keepExisting},
+		{"payouts", restore + `payouts WHERE ` + misroutedPayoutsPredicate + keepExisting},
+	} {
+		if _, err := conn.ExecContext(ctx, source.query, source.table); err != nil {
+			return fmt.Errorf("restoring typed-only requests from %s: %w", source.table, err)
+		}
 	}
 
 	rows, err := conn.QueryContext(ctx, `
@@ -1138,28 +1111,32 @@ func migrateMisroutedCapabilityRequests(ctx context.Context, conn *sql.Conn) err
 	}
 
 	for _, r := range misrouted {
-		misroutedTime, err := resourceUpdateTime(r.updatedAt)
+		misroutedTime := effectiveResourceTime(r.updatedAt, r.syncedAt)
+		existing, err := conn.QueryContext(ctx, `SELECT updated_at, synced_at FROM resources
+			WHERE scope_environment = ? AND scope_account = ? AND id = ?
+			AND resource_type IN ('capability_requests', 'capability-requests') AND json_valid(data)`,
+			r.scope.Environment, r.scope.Account, r.id)
 		if err != nil {
-			return fmt.Errorf("parsing misrouted capability request %s timestamp: %w", r.id, err)
+			return err
 		}
-
-		var existingUpdatedAt any
-		err = conn.QueryRowContext(ctx,
-			`SELECT updated_at FROM resources WHERE scope_environment = ? AND scope_account = ? AND resource_type = 'capability_requests' AND id = ?`,
-			r.scope.Environment, r.scope.Account, r.id,
-		).Scan(&existingUpdatedAt)
-		shouldPromote := false
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			shouldPromote = true
-		case err != nil:
-			return fmt.Errorf("checking canonical capability request %s: %w", r.id, err)
-		default:
-			existingTime, err := resourceUpdateTime(existingUpdatedAt)
-			if err != nil {
-				return fmt.Errorf("parsing canonical capability request %s timestamp: %w", r.id, err)
+		shouldPromote := true
+		for existing.Next() {
+			var updated, synced any
+			if err := existing.Scan(&updated, &synced); err != nil {
+				_ = existing.Close()
+				return err
 			}
-			shouldPromote = misroutedTime.After(existingTime)
+			t := effectiveResourceTime(updated, synced)
+			if t.IsZero() || !misroutedTime.After(t) {
+				shouldPromote = false
+			}
+		}
+		if err := existing.Err(); err != nil {
+			_ = existing.Close()
+			return err
+		}
+		if err := existing.Close(); err != nil {
+			return err
 		}
 
 		if shouldPromote {
@@ -1185,11 +1162,7 @@ func migrateMisroutedCapabilityRequests(ctx context.Context, conn *sql.Conn) err
 			if err := deleteFTSRows(ctx, conn, r.scope, "capability_requests", r.id); err != nil {
 				return err
 			}
-			if _, err := conn.ExecContext(ctx, `
-				INSERT INTO resources_fts (rowid, scope_environment, scope_account, id, resource_type, content)
-				VALUES (?, ?, ?, ?, 'capability_requests', ?)`,
-				scopedFTSRowID(r.scope, "capability_requests", r.id), r.scope.Environment, r.scope.Account, r.id, string(normalized),
-			); err != nil {
+			if err := indexScopedResource(ctx, conn, r.scope, "capability_requests", r.id, string(normalized)); err != nil {
 				return fmt.Errorf("indexing migrated capability request %s: %w", r.id, err)
 			}
 			if owner, _ := obj["accounts_id"].(string); owner != "" {
@@ -1205,6 +1178,9 @@ func migrateMisroutedCapabilityRequests(ctx context.Context, conn *sql.Conn) err
 				); err != nil {
 					return fmt.Errorf("upserting typed capability request %s: %w", r.id, err)
 				}
+			} else if _, err := conn.ExecContext(ctx, `DELETE FROM capability_requests
+				WHERE scope_environment = ? AND scope_account = ? AND id = ?`, r.scope.Environment, r.scope.Account, r.id); err != nil {
+				return fmt.Errorf("removing superseded typed capability request %s: %w", r.id, err)
 			}
 		}
 
@@ -1233,8 +1209,7 @@ func migrateMisroutedCapabilityRequests(ctx context.Context, conn *sql.Conn) err
 	return nil
 }
 
-// scopedFTSRowID keys the FTS row by scope as well as resource, so the same
-// resource ID in two scopes never shares (and never deletes) an FTS row.
+// scopedFTSRowID is the preferred (not necessarily unique) index slot.
 func scopedFTSRowID(scope Scope, resourceType, id string) int64 {
 	return ftsRowID(scope.Environment+"\x00"+scope.Account+"\x00"+resourceType, id)
 }
@@ -1464,23 +1439,34 @@ func (s *Store) upsertGenericResourceTx(tx *sql.Tx, resourceType, id string, dat
 		return err
 	}
 
-	ftsRowid := scopedFTSRowID(s.scope, resourceType, id)
-	// Use explicit rowid for FTS5 compatibility with modernc.org/sqlite.
-	// Standard DELETE WHERE column=? may not work on FTS5 virtual tables.
-	if _, err = tx.Exec(`DELETE FROM resources_fts WHERE rowid = ?`, ftsRowid); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: FTS index cleanup failed: %v\n", err)
-	}
-
-	if _, err = tx.Exec(
-		`INSERT INTO resources_fts (rowid, scope_environment, scope_account, id, resource_type, content)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		ftsRowid, s.scope.Environment, s.scope.Account, id, resourceType, string(data),
-	); err != nil {
-		// FTS insert failure is non-fatal
+	if err := indexScopedResource(context.Background(), tx, s.scope, resourceType, id, string(data)); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: FTS index update failed: %v\n", err)
 	}
 
 	return nil
+}
+
+// Start at the legacy rowid for compatibility; probe past other identities
+// rather than replacing a different resource whose hash happens to match.
+func indexScopedResource(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, scope Scope, resourceType, id, data string) error {
+	for rid := scopedFTSRowID(scope, resourceType, id); ; rid++ {
+		var same bool
+		err := q.QueryRowContext(ctx, `SELECT scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?
+			FROM resources_fts WHERE rowid = ?`, scope.Environment, scope.Account, resourceType, id, rid).Scan(&same)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && !same {
+			continue
+		}
+		_, err = q.ExecContext(ctx, `INSERT OR REPLACE INTO resources_fts
+			(rowid, scope_environment, scope_account, id, resource_type, content) VALUES (?, ?, ?, ?, ?, ?)`,
+			rid, scope.Environment, scope.Account, id, resourceType, data)
+		return err
+	}
 }
 
 func (s *Store) Upsert(resourceType, id string, data json.RawMessage) error {
@@ -1535,7 +1521,7 @@ func (s *Store) List(resourceType string, limit int) ([]json.RawMessage, error) 
 // same request visible under two accounts.
 func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessage, error) {
 	rows, err := s.db.Query(`
-		SELECT id, updated_at,
+		SELECT id, updated_at, synced_at,
 			CASE resource_type WHEN 'capability_requests' THEN 0 ELSE 1 END,
 			CASE WHEN NOT json_valid(data) THEN NULL
 				WHEN coalesce(nullif(data ->> '$.accounts_id', ''), nullif(data ->> '$.account_id', ''), data ->> '$.parent_id') = ?
@@ -1557,14 +1543,11 @@ func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessa
 	var versions []version
 	for rows.Next() {
 		var v version
-		var updatedAt any
-		if err := rows.Scan(&v.id, &updatedAt, &v.priority, &v.data); err != nil {
+		var updatedAt, syncedAt any
+		if err := rows.Scan(&v.id, &updatedAt, &syncedAt, &v.priority, &v.data); err != nil {
 			return nil, err
 		}
-		v.updatedAt, err = resourceUpdateTime(updatedAt)
-		if err != nil {
-			return nil, err
-		}
+		v.updatedAt = effectiveResourceTime(updatedAt, syncedAt)
 		versions = append(versions, v)
 	}
 	if err := rows.Err(); err != nil {
@@ -1588,6 +1571,14 @@ func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessa
 		}
 	}
 	return results, nil
+}
+
+func effectiveResourceTime(updated, synced any) time.Time {
+	if t, err := resourceUpdateTime(updated); err == nil && !t.IsZero() {
+		return t
+	}
+	t, _ := resourceUpdateTime(synced)
+	return t
 }
 
 func resourceUpdateTime(value any) (time.Time, error) {

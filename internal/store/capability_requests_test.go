@@ -147,6 +147,24 @@ func TestMigrateMisroutedCapabilityRequestsOnOpen(t *testing.T) {
 	setUpdatedAt(sA, "charges", "cr-newer-legacy", t1)
 	setUpdatedAt(sA, "capability-requests", "cr-newer-legacy", t2)
 
+	for _, rt := range []string{"charges", "capability-requests"} {
+		if err := sA.Upsert(rt, "cr-tie-legacy", json.RawMessage(`{"id":"cr-tie-legacy","account_id":"acct-a","type":"charges","status":"`+rt+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+		setUpdatedAt(sA, rt, "cr-tie-legacy", t1)
+	}
+	if err := sA.UpsertCapabilityRequests(json.RawMessage(`{"id":"cr-no-owner","account_id":"old-owner"}`)); err != nil {
+		t.Fatal(err)
+	}
+	setUpdatedAt(sA, "capability_requests", "cr-no-owner", t1)
+	setUpdatedAt(sA, "charges", "cr-no-owner", t2)
+	if err := sA.Upsert("capability_requests", "cr-pay-a", json.RawMessage(`broken`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sA.db.Exec(`UPDATE resources SET updated_at = NULL WHERE id = 'cr-pay-a' AND resource_type = 'payouts'`); err != nil {
+		t.Fatal(err)
+	}
+
 	// Orphaned misrouted rows present only in typed charges/payouts tables.
 	if _, err := sA.db.Exec(
 		`INSERT INTO "charges" ("scope_environment", "scope_account", "id", "data") VALUES (?, ?, ?, ?)`,
@@ -206,10 +224,13 @@ func TestMigrateMisroutedCapabilityRequestsOnOpen(t *testing.T) {
 	if err := sB.UpsertCharges(json.RawMessage(`{"id":"chg-scope-b","paykey":"pk_sb","amount":500,"payment_date":"2026-02-01","status":"paid"}`)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := sB.db.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
 	if err := sB.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Reopening via scopeA must migrate all scopes cleanly and keep schema version 3.
+	// Opening the v3 database from either scope upgrades both scopes.
 	verifyScopeA := func(pass string) {
 		t.Helper()
 		s, err := Open(dbPath, scopeA)
@@ -240,6 +261,9 @@ func TestMigrateMisroutedCapabilityRequestsOnOpen(t *testing.T) {
 			"cr-newer-misrouted": "fresh",
 			"cr-tie":             "winner-tie",
 			"cr-newer-legacy":    "fresh-legacy",
+			"cr-orphan-chg":      "active",
+			"cr-orphan-pay":      "active",
+			"cr-tie-legacy":      "capability-requests",
 		}
 		if len(got) != len(want) {
 			t.Fatalf("%s: acct-a capability requests = %v, want %v", pass, got, want)
@@ -315,7 +339,7 @@ func TestMigrateMisroutedCapabilityRequestsOnOpen(t *testing.T) {
 			t.Errorf("%s: typed payouts = %v, want %d untouched rows", pass, typedPayouts, len(untouchedPayouts))
 		}
 		typedCapReqs := scanTableIDs(t, s, "capability_requests")
-		for _, id := range []string{"cr-ind-a", "cr-chg-a", "cr-pay-a", "cr-chg-b", "cr-newer-canonical", "cr-newer-misrouted", "cr-tie", "cr-newer-legacy"} {
+		for _, id := range []string{"cr-ind-a", "cr-chg-a", "cr-pay-a", "cr-chg-b", "cr-newer-canonical", "cr-newer-misrouted", "cr-tie", "cr-orphan-chg", "cr-orphan-pay"} {
 			if !typedCapReqs[id] {
 				t.Errorf("%s: typed capability_requests missing %q (got %v)", pass, id, typedCapReqs)
 			}
@@ -465,5 +489,41 @@ func TestListAccountCapabilityRequestsDeduplicationTieBreakAndOwnership(t *testi
 	want2 := map[string]string{"cr-reassigned": "new-owner"}
 	if len(got2) != len(want2) || got2["cr-reassigned"] != "new-owner" {
 		t.Fatalf("acct-2 got %v, want %v", got2, want2)
+	}
+}
+
+func TestCapabilityRequestUpgradePreservesCollidingSearchHits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "collision.db")
+	s, err := Open(path, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Aa and BB have the same legacy rowid in each bucket. Source and
+	// destination slots both belong to unrelated BB records.
+	for _, row := range []struct{ bucket, id, payload string }{
+		{"charges", "BB", `{"id":"BB","amount":250,"marker":"realcharge"}`},
+		{"capability_requests", "BB", `{"id":"BB","marker":"otherrequest"}`},
+		{"charges", "Aa", `{"id":"Aa","type":"charges","marker":"movedrequest"}`},
+	} {
+		if err := s.Upsert(row.bucket, row.id, json.RawMessage(row.payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec(`PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path, testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for marker, bucket := range map[string]string{"realcharge": "charges", "otherrequest": "capability_requests", "movedrequest": "capability_requests"} {
+		hits, err := s.SearchTyped(bucket, marker, 10)
+		if err != nil || len(hits) != 1 {
+			t.Errorf("search %s for %s: got %s, %v", bucket, marker, hits, err)
+		}
 	}
 }

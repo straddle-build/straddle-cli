@@ -59,6 +59,7 @@ func TestWorkflowArchiveStoresDependentCapabilityRequests(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("workflow archive returned error: %v\nstderr: %s", runErr, stderr)
 	}
+	assertFreshCapabilityTables(t, dbPath, 4)
 	// Stdout must remain a single JSON summary object (no NDJSON leakage
 	// from the dependent pass, which runs under the forced humanFriendly=true
 	// that keeps archive's stdout clean for its own summary).
