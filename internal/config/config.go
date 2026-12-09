@@ -82,7 +82,7 @@ func Load(configPath string) (*Config, error) {
 	// Stamp AuthSource from the credential AuthHeader will send. Readers that
 	// run before the first request (the response cache key) must see the same
 	// label auth status and doctor report after it.
-	cfg.AuthHeader()
+	_, cfg.AuthSource = cfg.ResolveAuth()
 
 	// Base URL override (used by Straddle verify mode to point at mock/test
 	// servers). Stored in the unexported envBaseURL field so SaveTokens/
@@ -182,30 +182,38 @@ func normalizeEndpointTemplateValue(v string) string {
 	return strings.TrimRight(v, "/")
 }
 
-// AuthHeader returns the Authorization value requests send and sets
-// AuthSource to where that credential came from. The file label is the
-// literal "config" rather than "config:<path>": doctor reports the path
-// separately as config_path, and embedding it in auth_source would leak the
-// user's home directory through doctor's JSON envelope.
-func (c *Config) AuthHeader() string {
+// ResolveAuth returns the Authorization header value requests send and the
+// label describing where that credential came from, without mutating c. The
+// file label is the literal "config" rather than "config:<path>": doctor
+// reports the path separately as config_path, and embedding it in auth_source
+// would leak the user's home directory through doctor's JSON envelope.
+func (c *Config) ResolveAuth() (header, source string) {
 	if c.AuthHeaderVal != "" {
-		c.AuthSource = "config"
-		return c.AuthHeaderVal
+		return c.AuthHeaderVal, "config"
 	}
 	// Env-var token wins over file-stored AccessToken (env > config convention).
 	if c.envAPIKey != "" {
-		c.AuthSource = "env:STRADDLE_API_KEY"
-		return "Bearer " + c.envAPIKey
+		return "Bearer " + c.envAPIKey, "env:STRADDLE_API_KEY"
 	}
 	if c.StraddleApiKey != "" {
-		c.AuthSource = "config"
-		return "Bearer " + c.StraddleApiKey
+		return "Bearer " + c.StraddleApiKey, "config"
 	}
 	if c.AccessToken != "" {
-		c.AuthSource = "oauth2"
-		return "Bearer " + c.AccessToken
+		return "Bearer " + c.AccessToken, "oauth2"
 	}
-	return ""
+	return "", ""
+}
+
+// AuthHeader returns the Authorization value requests send and updates
+// AuthSource if it has not yet been stamped (for example, on a directly
+// constructed &Config{}). Skipping redundant writes keeps concurrent callers
+// on a Load()-initialized Config race-free.
+func (c *Config) AuthHeader() string {
+	header, source := c.ResolveAuth()
+	if source != "" && c.AuthSource != source {
+		c.AuthSource = source
+	}
+	return header
 }
 
 // Polling returns the notification polling endpoint URL and token.

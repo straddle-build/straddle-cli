@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -146,4 +147,44 @@ func TestAuthSourceMatchesSentCredential(t *testing.T) {
 			t.Fatalf("AuthSource = %q, want %q", cfg.AuthSource, "config")
 		}
 	})
+}
+
+// TestAuthHeader_ConcurrentAccess guards against data races when multiple
+// worker goroutines authenticate requests and read AuthSource simultaneously.
+func TestAuthHeader_ConcurrentAccess(t *testing.T) {
+	const fixtureKey = "fixture-concurrent-key"
+	const wantHeader = "Bearer " + fixtureKey
+	t.Setenv("STRADDLE_API_KEY", fixtureKey)
+	t.Setenv("STRADDLE_BASE_URL", "")
+	path := filepath.Join(t.TempDir(), "config.toml")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	const iterations = 100
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				if got := cfg.AuthHeader(); got != wantHeader {
+					t.Errorf("AuthHeader() = %q, want %q", got, wantHeader)
+					return
+				}
+				if got := cfg.AuthSource; got != "env:STRADDLE_API_KEY" {
+					t.Errorf("AuthSource = %q, want env:STRADDLE_API_KEY", got)
+					return
+				}
+				header, source := cfg.ResolveAuth()
+				if header != wantHeader || source != "env:STRADDLE_API_KEY" {
+					t.Errorf("ResolveAuth() = (%q, %q), want (%q, env:STRADDLE_API_KEY)", header, source, wantHeader)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
