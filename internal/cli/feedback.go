@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/straddle-build/straddle-cli/internal/client"
+	"github.com/straddle-build/straddle-cli/internal/cliutil"
 )
 
 // FeedbackEntry is one line in the local feedback ledger. Every run of
@@ -59,6 +60,7 @@ func feedbackAutoSend() bool {
 }
 
 func appendFeedback(entry FeedbackEntry) error {
+	entry.Text = cliutil.RedactCredentials(entry.Text)
 	p, err := feedbackFilePath()
 	if err != nil {
 		return err
@@ -72,6 +74,7 @@ func appendFeedback(entry FeedbackEntry) error {
 }
 
 func postFeedback(url string, entry FeedbackEntry) error {
+	entry.Text = cliutil.RedactCredentials(entry.Text)
 	body, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -123,11 +126,8 @@ maintainer sees it.`,
 			if text == "" {
 				return fmt.Errorf("feedback text is empty (pass arguments or --stdin)")
 			}
-			truncated := false
-			if len(text) > feedbackMaxTextLen {
-				text = text[:feedbackMaxTextLen]
-				truncated = true
-			}
+			text = cliutil.RedactCredentials(text)
+			text, truncated := cliutil.TruncateUTF8(text, feedbackMaxTextLen)
 
 			entry := FeedbackEntry{
 				Text:      text,
@@ -143,12 +143,13 @@ maintainer sees it.`,
 			upstreamResult := map[string]any{"sent": false}
 			if endpoint := feedbackEndpoint(); endpoint != "" && (send || feedbackAutoSend()) {
 				if err := postFeedback(endpoint, entry); err != nil {
-					fmt.Fprintf(cmd.ErrOrStderr(), "warning: feedback upstream POST failed: %v\n", err)
+					errMsg := cliutil.RedactCredentials(err.Error())
+					fmt.Fprintf(cmd.ErrOrStderr(), "warning: feedback upstream POST failed: %s\n", errMsg)
 					upstreamResult["sent"] = false
-					upstreamResult["error"] = err.Error()
+					upstreamResult["error"] = errMsg
 				} else {
 					upstreamResult["sent"] = true
-					upstreamResult["endpoint"] = endpoint
+					upstreamResult["endpoint"] = cliutil.RedactCredentials(endpoint)
 				}
 			}
 
@@ -212,6 +213,7 @@ func newFeedbackListCmd(flags *rootFlags) *cobra.Command {
 				if err := json.Unmarshal([]byte(line), &e); err != nil {
 					continue
 				}
+				e.Text = cliutil.RedactCredentials(e.Text)
 				entries = append(entries, e)
 			}
 			if limit > 0 && limit < len(entries) {

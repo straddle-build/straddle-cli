@@ -260,14 +260,14 @@ func syncErrorJSON(resource, parent string, err error) string {
 		Event:    "sync_error",
 		Resource: resource,
 		Parent:   parent,
-		Error:    err.Error(),
+		Error:    cliutil.RedactCredentials(err.Error()),
 	}
 	var apiErr *client.APIError
 	if errors.As(err, &apiErr) {
 		payload.Status = apiErr.StatusCode
 		payload.Method = apiErr.Method
 		payload.Path = apiErr.Path
-		payload.Body = apiErr.Body
+		payload.Body = cliutil.RedactCredentials(apiErr.Body)
 	}
 	out, _ := json.Marshal(payload)
 	return string(out)
@@ -507,7 +507,7 @@ func writeAPIErrorEnvelope(flags *rootFlags, err error, code int) {
 		out = os.Stdout
 	}
 	_ = json.NewEncoder(out).Encode(map[string]any{
-		"error": err.Error(),
+		"error": cliutil.RedactCredentials(err.Error()),
 		"code":  code,
 	})
 }
@@ -517,6 +517,17 @@ func classifyAPIError(err error, flags *rootFlags) error {
 	var confirmation *productionConfirmationError
 	if errors.As(err, &confirmation) {
 		return usageErr(err)
+	}
+	var apiErrVal *client.APIError
+	if errors.As(err, &apiErrVal) && apiErrVal != nil {
+		if redactedBody := cliutil.RedactCredentials(apiErrVal.Body); redactedBody != apiErrVal.Body {
+			err = &client.APIError{
+				Method:     apiErrVal.Method,
+				Path:       apiErrVal.Path,
+				StatusCode: apiErrVal.StatusCode,
+				Body:       redactedBody,
+			}
+		}
 	}
 	msg := err.Error()
 	switch {
