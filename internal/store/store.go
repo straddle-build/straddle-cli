@@ -1329,17 +1329,34 @@ func (s *Store) List(resourceType string, limit int) ([]json.RawMessage, error) 
 	))
 }
 
-// ListAccountCapabilityRequests includes write-through rows from older CLIs.
-// Pick the latest stored copy before applying ownership so a superseded row
-// cannot make the same request visible under two accounts.
+// ListAccountCapabilityRequests returns every stored capability request owned
+// by accountID, including legacy capability-requests writes and payment
+// capability requests routed into charges/payouts by sync's discriminator
+// dispatcher. Pick the latest stored copy before applying ownership so a
+// superseded row cannot make the same request visible under two accounts.
 func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessage, error) {
 	return collectResourceRows(s.db.Query(`
 		WITH versions AS (
 			SELECT data, updated_at, row_number() OVER (
-				PARTITION BY id ORDER BY updated_at DESC, resource_type DESC
+				PARTITION BY id ORDER BY updated_at DESC,
+					CASE resource_type
+						WHEN 'capability_requests' THEN 0
+						WHEN 'capability-requests' THEN 1
+						ELSE 2
+					END ASC,
+					resource_type ASC
 			) AS version
 			FROM resources WHERE scope_environment = ? AND scope_account = ?
-			  AND resource_type IN ('capability_requests', 'capability-requests')
+			  AND resource_type IN ('capability_requests', 'capability-requests', 'charges', 'payouts')
+			  AND (
+				resource_type IN ('capability_requests', 'capability-requests')
+				OR (
+					data ->> '$.type' = resource_type
+					AND json_type(data, '$.paykey') IS NULL
+					AND json_type(data, '$.amount') IS NULL
+					AND json_type(data, '$.payment_date') IS NULL
+				)
+			  )
 		)
 		SELECT data FROM versions WHERE version = 1 AND coalesce(
 			nullif(data ->> '$.accounts_id', ''), nullif(data ->> '$.account_id', ''), data ->> '$.parent_id'
