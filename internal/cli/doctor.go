@@ -4,10 +4,14 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -135,11 +139,13 @@ func isSuggestableReadLeaf(cmd *cobra.Command) bool {
 
 func newDoctorCmd(flags *rootFlags) *cobra.Command {
 	var failOn string
+	var verifyAuth bool
 	cmd := &cobra.Command{
 		Use:   "doctor",
 		Short: "Check CLI health",
 		Example: `  straddle doctor
   straddle doctor --json
+  straddle doctor --verify-auth --json
   straddle doctor --fail-on warn`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			report := map[string]any{}
@@ -152,6 +158,15 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 				report["config"] = "ok"
 				report["config_path"] = cfg.Path
 				report["base_url"] = cfg.EffectiveBaseURL()
+				if conflict, ok := cfg.EnvironmentConflict(); ok {
+					report["environment_conflict"] = doctorEnvironmentConflict{
+						Detail: fmt.Sprintf("STRADDLE_BASE_URL overrides STRADDLE_ENVIRONMENT=%s: requests go to %s, not %s. Unset one of them.",
+							conflict.Environment, conflict.ResolvedOrigin, conflict.EnvironmentOrigin),
+						Environment:       conflict.Environment,
+						EnvironmentOrigin: conflict.EnvironmentOrigin,
+						ResolvedOrigin:    conflict.ResolvedOrigin,
+					}
+				}
 			}
 
 			// Check auth
@@ -199,6 +214,9 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 			default:
 				report["env_vars"] = fmt.Sprintf("OK %d/%d available", len(authEnvSet), 1)
 			}
+
+			runtimeCtx := resolveRuntimeContext(cmd.Context())
+			report["runtime_context"] = runtimeCtx
 
 			// Check API connectivity and validate credentials.
 			//
@@ -255,11 +273,17 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 
 					// Step 2: Validate credentials with an authenticated probe.
 					authHeader := cfg.AuthHeader()
-					if authHeader == "" {
+					switch {
+					case authHeader == "":
 						// No auth configured — skip credential validation
-					} else if reachErr != nil && !errors.As(reachErr, &reachAPIErr) {
+					case reachErr != nil && !errors.As(reachErr, &reachAPIErr):
 						report["credentials"] = "skipped (API unreachable)"
-					} else {
+					case verifyAuth:
+						verification, capabilities := verifyDoctorAuth(flags, c, runtimeCtx)
+						report["credentials"] = verification.summary()
+						report["auth_verification"] = verification
+						report["capabilities"] = capabilities
+					default:
 						suggestion := suggestReadCommand(cmd.Root())
 						if suggestion != "" {
 							report["credentials"] = fmt.Sprintf("present, not verified. Run `%s %s` to confirm the token works end-to-end.", "straddle", suggestion)
@@ -271,7 +295,6 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 			} else if cfg != nil && cfg.EffectiveBaseURL() == "" {
 				report["api"] = "not configured (set base_url in config file)"
 			}
-			report["runtime_context"] = resolveRuntimeContext(cmd.Context())
 			// Cache health: only reported when this CLI has a local store.
 			// Surfaces rows + last_synced_at per resource, schema version,
 			// and a fresh/stale/unknown verdict so agents can introspect
@@ -304,45 +327,16 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 
 			// Human-readable output with color
 			w := cmd.OutOrStdout()
-			checkKeys := []struct{ key, label string }{
-				{"config", "Config"},
-				{"auth", "Auth"},
-				{"env_vars", "Env Vars"},
-				{"verify_mode", "Verify Mode"},
-				{"api", "API"},
-				{"credentials", "Credentials"},
-			}
-			for _, ck := range checkKeys {
+			for _, ck := range doctorChecks {
 				v, ok := report[ck.key]
 				if !ok {
 					continue
 				}
 				s := fmt.Sprintf("%v", v)
-				indicator := green("OK")
-				switch {
-				case strings.HasPrefix(s, "INFO"):
-					indicator = yellow("INFO")
-				case strings.HasPrefix(s, "ERROR"):
-					indicator = red("FAIL")
-				case strings.HasPrefix(s, "optional"):
-					// Optional-auth CLI with no key set — informational, not a failure.
-					indicator = yellow("INFO")
-				case strings.Contains(s, "scope-limited"):
-					indicator = yellow("WARN")
-				case strings.Contains(s, "not verified"):
-					// "present, not verified" — credentials are loaded but no
-					// probe ran. Informational, not a warning; a clean config
-					// shouldn't render yellow WARN in CI dashboards.
-					indicator = yellow("INFO")
-				case doctorValueIsError(s):
-					indicator = red("FAIL")
-				case s == "not required":
-					// Public APIs: no auth needed is a healthy state, not a warning.
-					indicator = green("OK")
-				case strings.Contains(s, "not ") || strings.Contains(s, "skipped") || strings.Contains(s, "inferred"):
-					indicator = yellow("WARN")
-				}
-				fmt.Fprintf(w, "  %s %s: %s\n", indicator, ck.label, s)
+				fmt.Fprintf(w, "  %s %s: %s\n", colorDoctorIndicator(doctorCheckIndicator(s)), ck.label, s)
+			}
+			if conflict, ok := report["environment_conflict"].(doctorEnvironmentConflict); ok {
+				fmt.Fprintf(w, "  %s Environment Conflict: %s\n", red("FAIL"), conflict.Detail)
 			}
 			// Print info keys without status indicator
 			for _, key := range []string{"config_path", "base_url", "auth_source", "version"} {
@@ -357,7 +351,10 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 			if keyURL, ok := report["auth_key_url"]; ok {
 				fmt.Fprintf(w, "  Get a key at: %v\n", keyURL)
 			}
-			renderRuntimeContext(w, report["runtime_context"].(runtimeContext))
+			renderRuntimeContext(w, runtimeCtx)
+			if capabilities, ok := report["capabilities"].(doctorCapabilities); ok {
+				renderCapabilities(w, capabilities)
+			}
 			// Cache section: render after the primary health block so it
 			// sits next to version info, mirroring the JSON report layout.
 			if cacheAny, ok := report["cache"]; ok {
@@ -368,15 +365,68 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 			return doctorExitForFailOn(failOn, report)
 		},
 	}
-	cmd.Flags().StringVar(&failOn, "fail-on", "", "Exit non-zero when a health level is reached: stale, error. Default is never.")
+	cmd.Flags().StringVar(&failOn, "fail-on", "", "Exit non-zero at a health level or worse: error (any failure), stale (a failure or stale cache), warn (a failure, stale cache, or warning). Default is never.")
+	cmd.Flags().BoolVar(&verifyAuth, "verify-auth", false, "Verify the credentials with live read-only API requests and report the charges, payouts, and embed capabilities")
 	return markStoreScoped(cmd)
+}
+
+// doctorChecks lists the report keys rendered as health checks, in display
+// order. The --fail-on=warn gate reads the same list, so a check rendered
+// WARN always trips it.
+var doctorChecks = []struct{ key, label string }{
+	{"config", "Config"},
+	{"auth", "Auth"},
+	{"env_vars", "Env Vars"},
+	{"verify_mode", "Verify Mode"},
+	{"api", "API"},
+	{"credentials", "Credentials"},
+}
+
+// doctorCheckIndicator classifies a check value as OK, INFO, WARN, or FAIL.
+// The human renderer colors it and the --fail-on gate reads it, so the
+// output and the exit code agree on what counts as a warning.
+func doctorCheckIndicator(s string) string {
+	switch {
+	case strings.HasPrefix(s, "INFO"):
+		return "INFO"
+	case strings.HasPrefix(s, "ERROR"):
+		return "FAIL"
+	case strings.HasPrefix(s, "optional"):
+		// Optional-auth CLI with no key set — informational, not a failure.
+		return "INFO"
+	case strings.Contains(s, "scope-limited"):
+		return "WARN"
+	case strings.Contains(s, "not verified"):
+		// "present, not verified" — credentials are loaded but no
+		// probe ran. Informational, not a warning; a clean config
+		// shouldn't render yellow WARN in CI dashboards.
+		return "INFO"
+	case doctorValueIsError(s):
+		return "FAIL"
+	case s == "not required":
+		// Public APIs: no auth needed is a healthy state, not a warning.
+		return "OK"
+	case strings.Contains(s, "not ") || strings.Contains(s, "skipped") || strings.Contains(s, "inferred"):
+		return "WARN"
+	}
+	return "OK"
+}
+
+func colorDoctorIndicator(indicator string) string {
+	switch indicator {
+	case "FAIL":
+		return red(indicator)
+	case "WARN", "INFO":
+		return yellow(indicator)
+	}
+	return green(indicator)
 }
 
 // doctorValueIsError reports whether a doctor report string value represents
 // a failure-classified state. It is the single source of truth shared by the
-// human renderer's red FAIL indicator (see newDoctorCmd) and the --fail-on
-// exit gate (see doctorExitForFailOn), so the colored output and the exit
-// code cannot diverge on what counts as an error.
+// human renderer's red FAIL indicator (see doctorCheckIndicator) and the
+// --fail-on exit gate (see doctorExitForFailOn), so the colored output and
+// the exit code cannot diverge on what counts as an error.
 //
 // "not configured" is included because a CLI with no base URL or no auth
 // cannot function — the renderer already paints these states red, and the
@@ -384,13 +434,15 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 // exit code. This closed a latent bug where `straddle doctor --fail-on=error`
 // printed `FAIL API: not configured ...` yet exited 0.
 func doctorValueIsError(s string) bool {
-	return strings.Contains(s, "error") || strings.Contains(s, "not configured") || strings.Contains(s, "unreachable") || strings.Contains(s, "invalid") || strings.Contains(s, "missing")
+	return strings.Contains(s, "error") || strings.Contains(s, "not configured") || strings.Contains(s, "unreachable") || strings.Contains(s, "invalid") || strings.Contains(s, "missing") || strings.Contains(s, "wrong environment")
 }
 
 // doctorExitForFailOn returns a non-nil error when the report's worst
-// status meets or exceeds the --fail-on threshold. "error" always trips
-// when any section reports an error; "stale" also trips when the cache
-// section is stale. The default empty string means never fail on status.
+// status meets or exceeds the --fail-on threshold. "error" trips when any
+// section reports an error; "stale" also trips when the cache section is
+// stale; "warn" also trips when a check renders WARN. An environment
+// conflict is an error: the environment the user selected is ignored. The
+// default empty string means never fail on status.
 func doctorExitForFailOn(failOn string, report map[string]any) error {
 	if failOn == "" {
 		return nil
@@ -398,21 +450,29 @@ func doctorExitForFailOn(failOn string, report map[string]any) error {
 	worstError := false
 	worstStale := false
 	for _, v := range report {
-		s, ok := v.(string)
-		if ok {
-			if doctorValueIsError(s) {
+		switch v := v.(type) {
+		case string:
+			if doctorValueIsError(v) {
 				worstError = true
 			}
-		}
-		if m, ok := v.(map[string]any); ok {
-			if st, _ := m["status"].(string); st == "error" {
+		case map[string]any:
+			if st, _ := v["status"].(string); st == "error" {
 				worstError = true
 			} else if st == "stale" {
 				worstStale = true
 			}
-		}
-		if rc, ok := v.(runtimeContext); ok && rc.Error != "" {
+		case runtimeContext:
+			if v.Error != "" {
+				worstError = true
+			}
+		case doctorEnvironmentConflict:
 			worstError = true
+		}
+	}
+	worstWarn := false
+	for _, ck := range doctorChecks {
+		if s, ok := report[ck.key].(string); ok && doctorCheckIndicator(s) == "WARN" {
+			worstWarn = true
 		}
 	}
 	switch failOn {
@@ -424,10 +484,270 @@ func doctorExitForFailOn(failOn string, report map[string]any) error {
 		if worstError || worstStale {
 			return fmt.Errorf("doctor: --fail-on=stale triggered")
 		}
+	case "warn":
+		if worstError || worstStale || worstWarn {
+			return fmt.Errorf("doctor: --fail-on=warn triggered")
+		}
 	default:
-		return fmt.Errorf("doctor: unknown --fail-on value %q (valid: stale, error)", failOn)
+		return fmt.Errorf("doctor: unknown --fail-on value %q (valid: error, stale, warn)", failOn)
 	}
 	return nil
+}
+
+// doctorEnvironmentConflict reports STRADDLE_BASE_URL overriding a
+// STRADDLE_ENVIRONMENT that selects another origin.
+type doctorEnvironmentConflict struct {
+	Detail            string `json:"detail"`
+	Environment       string `json:"environment"`
+	EnvironmentOrigin string `json:"environment_origin"`
+	ResolvedOrigin    string `json:"resolved_origin"`
+}
+
+// doctorAuthStatus is the outcome of --verify-auth.
+type doctorAuthStatus string
+
+const (
+	doctorAuthValid            doctorAuthStatus = "valid"
+	doctorAuthInvalid          doctorAuthStatus = "invalid"
+	doctorAuthWrongEnvironment doctorAuthStatus = "wrong_environment"
+	doctorAuthError            doctorAuthStatus = "error"
+	doctorAuthSkipped          doctorAuthStatus = "skipped"
+)
+
+// doctorAuthVerification is what --verify-auth learned about the
+// credentials at the resolved origin.
+type doctorAuthVerification struct {
+	Status doctorAuthStatus `json:"status"`
+	Origin string           `json:"origin"`
+	// KeyOrigin is the official Straddle origin the key authenticates
+	// against when Status is wrong_environment.
+	KeyOrigin string `json:"key_origin,omitempty"`
+	Detail    string `json:"detail"`
+}
+
+// summary is the credentials check line; its wording carries the keywords
+// doctorCheckIndicator classifies.
+func (v doctorAuthVerification) summary() string {
+	switch v.Status {
+	case doctorAuthValid:
+		return "verified: " + v.Detail
+	case doctorAuthInvalid:
+		return "invalid: " + v.Detail
+	case doctorAuthWrongEnvironment:
+		return "wrong environment: " + v.Detail
+	case doctorAuthSkipped:
+		return "skipped (" + v.Detail + ")"
+	default:
+		return "error: " + v.Detail
+	}
+}
+
+// doctorCapabilities reports what the verified key may do. Null means the
+// API did not say; doctor never infers a capability.
+type doctorCapabilities struct {
+	Charges *string `json:"charges"`
+	Payouts *string `json:"payouts"`
+	Embed   *bool   `json:"embed"`
+	// AccountID names the embedded account whose payment types are reported.
+	AccountID *string `json:"account_id"`
+	Detail    string  `json:"detail,omitempty"`
+}
+
+const (
+	doctorAccountsPath  = "/v1/accounts"
+	doctorCustomersPath = "/v1/customers"
+)
+
+// straddleEnvironment is an official Straddle API environment.
+type straddleEnvironment struct{ name, origin string }
+
+// otherStraddleEnvironment pairs each official Straddle API origin with the
+// other environment. After a 401, doctor asks the other environment whether
+// it accepts the key, to tell a wrong-environment key from an invalid one.
+// The key is never sent to an origin outside this table. Tests replace it to
+// point at local servers.
+var otherStraddleEnvironment = map[string]straddleEnvironment{
+	"https://sandbox.straddle.com":    {name: "production", origin: "https://production.straddle.com"},
+	"https://production.straddle.com": {name: "sandbox", origin: "https://sandbox.straddle.com"},
+}
+
+// verifyDoctorAuth confirms the credentials authenticate with uncached,
+// read-only requests and reports the capabilities those reads expose.
+// GET /v1/accounts answers only Embed platform keys; a 403 there marks a
+// direct account key, which GET /v1/customers then verifies. Each request
+// follows the Straddle-Account-Id policy for its operation.
+func verifyDoctorAuth(flags *rootFlags, c *client.Client, rc runtimeContext) (doctorAuthVerification, doctorCapabilities) {
+	origin, err := apiEnvironment(c.BaseURL, c.Config.EffectiveTemplateVars())
+	if err != nil {
+		origin = c.BaseURL
+	}
+	if c.DryRun {
+		return doctorAuthVerification{Status: doctorAuthSkipped, Origin: origin, Detail: "--dry-run sends no requests"},
+			doctorCapabilities{Detail: "credentials were not verified"}
+	}
+	c.NoCache = true
+	getter := syncGetter{client: c}
+	if rc.IntegrationType != nil {
+		getter.integrationType = *rc.IntegrationType
+	}
+	if rc.ActingAccount != nil {
+		getter.account = *rc.ActingAccount
+	}
+	firstPage := map[string]string{"page_size": "1"}
+
+	accounts, err := getter.Get(doctorAccountsPath, firstPage)
+	var apiErr *client.APIError
+	switch {
+	case err == nil:
+		embed := true
+		capabilities := doctorCapabilities{Embed: &embed}
+		readAccountPaymentTypes(getter, accounts, rc.ActingAccount, &capabilities)
+		return doctorAuthVerification{Status: doctorAuthValid, Origin: origin, Detail: "authenticated GET " + doctorAccountsPath}, capabilities
+	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden:
+		if _, err := getter.Get(doctorCustomersPath, firstPage); err != nil {
+			return doctorAuthFailure(flags, origin, doctorCustomersPath, err)
+		}
+		embed := false
+		return doctorAuthVerification{
+			Status: doctorAuthValid,
+			Origin: origin,
+			Detail: "authenticated GET " + doctorCustomersPath + "; GET " + doctorAccountsPath + " answered HTTP 403, so the key belongs to a direct account",
+		}, doctorCapabilities{
+			Embed:  &embed,
+			Detail: "charge and payout status is read from an embedded account's settings, which a direct account key cannot list",
+		}
+	default:
+		return doctorAuthFailure(flags, origin, doctorAccountsPath, err)
+	}
+}
+
+// doctorAuthFailure classifies a failed verification read. A 401 from an
+// official Straddle origin is retried read-only against the other official
+// environment: if that one accepts the key, the key is valid but belongs to
+// the other environment.
+func doctorAuthFailure(flags *rootFlags, origin, path string, err error) (doctorAuthVerification, doctorCapabilities) {
+	unknown := doctorCapabilities{Detail: "credentials were not verified"}
+	failure := doctorRequestFailure(path, err)
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		return doctorAuthVerification{Status: doctorAuthError, Origin: origin, Detail: failure}, unknown
+	}
+	other, ok := otherStraddleEnvironment[origin]
+	if !ok {
+		return doctorAuthVerification{Status: doctorAuthInvalid, Origin: origin, Detail: failure}, unknown
+	}
+	accepted, otherErr := keyAuthenticatesAt(flags, other.origin)
+	switch {
+	case otherErr != nil:
+		failure += fmt.Sprintf("; could not ask %s whether it accepts the key: %s", other.origin, otherErr)
+	case accepted:
+		return doctorAuthVerification{
+			Status:    doctorAuthWrongEnvironment,
+			Origin:    origin,
+			KeyOrigin: other.origin,
+			Detail: fmt.Sprintf("the key authenticates against %s, not %s; select %s (STRADDLE_ENVIRONMENT=%s) or use a key issued for %s",
+				other.origin, origin, other.name, other.name, origin),
+		}, unknown
+	default:
+		failure += "; " + other.origin + " rejects it too"
+	}
+	return doctorAuthVerification{Status: doctorAuthInvalid, Origin: origin, Detail: failure}, unknown
+}
+
+// keyAuthenticatesAt reports whether origin accepts the configured key for
+// an uncached read-only GET /v1/accounts. A 403 still proves the key
+// authenticated.
+func keyAuthenticatesAt(flags *rootFlags, origin string) (bool, error) {
+	c, err := flags.newClient()
+	if err != nil {
+		return false, err
+	}
+	c.NoCache = true
+	c.BaseURL = origin
+	_, err = c.Get(doctorAccountsPath, map[string]string{"page_size": "1"})
+	var apiErr *client.APIError
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden:
+		return true, nil
+	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized:
+		return false, nil
+	default:
+		return false, errors.New(doctorRequestFailure(doctorAccountsPath, err))
+	}
+}
+
+// readAccountPaymentTypes reports charge and payout status from the acting
+// account's settings, or from the first listed account's when no account is
+// selected. Missing values stay null.
+func readAccountPaymentTypes(getter syncGetter, accounts json.RawMessage, acting *string, capabilities *doctorCapabilities) {
+	accountID := ""
+	if acting != nil {
+		accountID = *acting
+	} else {
+		var list struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(accounts, &list) == nil && len(list.Data) > 0 {
+			accountID = list.Data[0].ID
+		}
+	}
+	if accountID == "" {
+		capabilities.Detail = "no embedded account to read charge and payout status from; select one with 'straddle use-account <acct_id>'"
+		return
+	}
+	capabilities.AccountID = &accountID
+	path := "/v1/account_settings/" + url.PathEscape(accountID)
+	body, err := getter.Get(path, nil)
+	if err != nil {
+		capabilities.Detail = doctorRequestFailure(path, err)
+		return
+	}
+	var settings struct {
+		Data struct {
+			PaymentTypes struct {
+				Charges string `json:"charges"`
+				Payouts string `json:"payouts"`
+			} `json:"payment_types"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &settings); err != nil {
+		capabilities.Detail = fmt.Sprintf("GET %s returned an unreadable body: %s", path, err)
+		return
+	}
+	if v := settings.Data.PaymentTypes.Charges; v != "" {
+		capabilities.Charges = &v
+	}
+	if v := settings.Data.PaymentTypes.Payouts; v != "" {
+		capabilities.Payouts = &v
+	}
+}
+
+// doctorRequestFailure describes a failed read: the HTTP status and the
+// Straddle error title and detail when the server sent one (error bodies are
+// already credential-redacted by the client), else the transport error.
+func doctorRequestFailure(path string, err error) string {
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) {
+		return err.Error()
+	}
+	failure := fmt.Sprintf("GET %s returned HTTP %d", path, apiErr.StatusCode)
+	var envelope struct {
+		Error struct {
+			Title  string `json:"title"`
+			Detail string `json:"detail"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(apiErr.Body), &envelope) != nil {
+		return failure
+	}
+	if reason := strings.Trim(envelope.Error.Title+": "+envelope.Error.Detail, ": "); reason != "" {
+		failure += " (" + reason + ")"
+	}
+	return failure
 }
 
 // collectCacheReport opens the local store, reads per-resource sync state,
@@ -551,6 +871,26 @@ func renderRuntimeContext(w io.Writer, rc runtimeContext) {
 	}
 	if rc.Error != "" {
 		fmt.Fprintf(w, "    error: %s\n", rc.Error)
+	}
+}
+
+func renderCapabilities(w io.Writer, capabilities doctorCapabilities) {
+	status := func(s *string) string {
+		if s == nil {
+			return "unknown"
+		}
+		return *s
+	}
+	embed := "unknown"
+	if capabilities.Embed != nil {
+		embed = strconv.FormatBool(*capabilities.Embed)
+	}
+	fmt.Fprintf(w, "  Capabilities: charges=%s payouts=%s embed=%s\n", status(capabilities.Charges), status(capabilities.Payouts), embed)
+	if capabilities.AccountID != nil {
+		fmt.Fprintf(w, "    account_id: %s\n", *capabilities.AccountID)
+	}
+	if capabilities.Detail != "" {
+		fmt.Fprintf(w, "    detail: %s\n", capabilities.Detail)
 	}
 }
 

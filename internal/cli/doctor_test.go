@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +30,7 @@ func doctorSetup(t *testing.T, configToml string) string {
 	t.Setenv("HOME", home)
 	t.Setenv("STRADDLE_PLATFORM_CONFIG", filepath.Join(home, "platform.toml"))
 	t.Setenv("STRADDLE_BASE_URL", "")
+	t.Setenv("STRADDLE_ENVIRONMENT", "")
 	t.Setenv("STRADDLE_VERIFY", "")
 	t.Setenv("STRADDLE_VERIFY_LIVE_HTTP", "")
 	configPath := filepath.Join(home, "config.toml")
@@ -86,6 +89,8 @@ func TestDoctorValueIsError(t *testing.T) {
 		{name: "credentials not verified is not an error", s: "present, not verified. Run straddle accounts list to confirm the token works end-to-end.", want: false},
 		{name: "verify normal operation", s: "normal operation", want: false},
 		{name: "blocked interstitial is not error-classified", s: "blocked by Cloudflare interstitial — the configured transport reached the wall.", want: false},
+		{name: "wrong environment credentials", s: "wrong environment: the key authenticates against https://production.straddle.com, not https://sandbox.straddle.com", want: true},
+		{name: "verified credentials", s: "verified: authenticated GET /v1/accounts", want: false},
 		{name: "empty string", s: "", want: false},
 	}
 	for _, tt := range tests {
@@ -189,8 +194,68 @@ func TestDoctorExitForFailOn(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "unknown failOn value errors",
+			name:    "warn trips on a check rendered WARN",
 			failOn:  "warn",
+			report:  map[string]any{"credentials": "skipped (--dry-run sends no requests)"},
+			wantErr: true,
+		},
+		{
+			name:    "error ignores a check rendered WARN",
+			failOn:  "error",
+			report:  map[string]any{"credentials": "skipped (--dry-run sends no requests)"},
+			wantErr: false,
+		},
+		{
+			name:    "warn trips on stale cache",
+			failOn:  "warn",
+			report:  map[string]any{"cache": map[string]any{"status": "stale"}},
+			wantErr: true,
+		},
+		{
+			name:    "warn trips on error-level values",
+			failOn:  "warn",
+			report:  map[string]any{"credentials": "invalid: GET /v1/accounts returned HTTP 401"},
+			wantErr: true,
+		},
+		{
+			name:    "warn ignores INFO checks and verified credentials",
+			failOn:  "warn",
+			report:  map[string]any{"verify_mode": "INFO ACTIVE — live HTTP opt-in (mutating verbs dial out)", "credentials": "verified: authenticated GET /v1/accounts", "cache": map[string]any{"status": "unknown"}},
+			wantErr: false,
+		},
+		{
+			name:    "warn ignores values that are not checks",
+			failOn:  "warn",
+			report:  map[string]any{"config_path": "/home/u/not synced/config.toml"},
+			wantErr: false,
+		},
+		{
+			name:    "error trips on wrong-environment credentials",
+			failOn:  "error",
+			report:  map[string]any{"credentials": "wrong environment: the key authenticates against https://production.straddle.com"},
+			wantErr: true,
+		},
+		{
+			name:    "error trips on an environment conflict",
+			failOn:  "error",
+			report:  map[string]any{"environment_conflict": doctorEnvironmentConflict{}},
+			wantErr: true,
+		},
+		{
+			name:    "stale trips on an environment conflict",
+			failOn:  "stale",
+			report:  map[string]any{"environment_conflict": doctorEnvironmentConflict{}},
+			wantErr: true,
+		},
+		{
+			name:    "warn trips on an environment conflict",
+			failOn:  "warn",
+			report:  map[string]any{"environment_conflict": doctorEnvironmentConflict{}},
+			wantErr: true,
+		},
+		{
+			name:    "unknown failOn value errors",
+			failOn:  "bogus",
 			report:  map[string]any{"api": "reachable"},
 			wantErr: true,
 		},
@@ -632,5 +697,349 @@ func TestDoctorFailOnErrorTripsWhenEndpointDownWithWarmCache(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "--fail-on=error triggered") {
 		t.Fatalf("error = %v, want --fail-on=error triggered", err)
+	}
+}
+
+// fakeStraddleAPI answers doctor's reads the way the Straddle API does:
+// GET / is open, every other path needs the accepted key, GET /v1/accounts
+// answers accountsStatus (200 for an Embed platform key, 403 for a direct
+// account key), and account settings carry the payment types unless
+// settingsStatus overrides them. It records each request with any
+// Straddle-Account-Id header it carried.
+type fakeStraddleAPI struct {
+	acceptedKey    string
+	accountsStatus int
+	settingsStatus int
+
+	mu       sync.Mutex
+	requests []string
+}
+
+func (f *fakeStraddleAPI) start(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request := r.Method + " " + r.URL.Path
+		if account := r.Header.Get("Straddle-Account-Id"); account != "" {
+			request += " Straddle-Account-Id=" + account
+		}
+		f.mu.Lock()
+		f.requests = append(f.requests, request)
+		f.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		writeError := func(status int, title string) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"response_type":"error","error":{"status":` + strconv.Itoa(status) + `,"type":"error","title":"` + title + `","detail":"Request refused."}}`))
+		}
+		switch {
+		case r.URL.Path == "/":
+			_, _ = w.Write([]byte(`{}`))
+		case r.Header.Get("Authorization") != "Bearer "+f.acceptedKey:
+			writeError(http.StatusUnauthorized, "Unauthorized")
+		case r.URL.Path == "/v1/accounts" && f.accountsStatus != http.StatusOK:
+			writeError(f.accountsStatus, http.StatusText(f.accountsStatus))
+		case r.URL.Path == "/v1/accounts":
+			_, _ = w.Write([]byte(`{"response_type":"array","data":[{"id":"acct_first"},{"id":"acct_second"}]}`))
+		case r.URL.Path == "/v1/customers":
+			_, _ = w.Write([]byte(`{"response_type":"array","data":[]}`))
+		case strings.HasPrefix(r.URL.Path, "/v1/account_settings/") && f.settingsStatus == 0:
+			_, _ = w.Write([]byte(`{"response_type":"object","data":{"payment_types":{"charges":"active","payouts":"inactive"}}}`))
+		case strings.HasPrefix(r.URL.Path, "/v1/account_settings/"):
+			writeError(f.settingsStatus, http.StatusText(f.settingsStatus))
+		default:
+			writeError(http.StatusNotFound, "Not Found")
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func (f *fakeStraddleAPI) takeRequests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	requests := f.requests
+	f.requests = nil
+	return requests
+}
+
+// decodeDoctorReport decodes doctor's JSON report.
+func decodeDoctorReport(t *testing.T, stdout string) map[string]any {
+	t.Helper()
+	var report map[string]any
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+		t.Fatalf("decode doctor report: %v\n%s", err, stdout)
+	}
+	return report
+}
+
+// TestDoctorWithoutVerifyAuthOnlyProbesReachability keeps the default
+// doctor run to its unauthenticated GET / probe: authenticated capability
+// reads happen only when --verify-auth asks for them.
+func TestDoctorWithoutVerifyAuthOnlyProbesReachability(t *testing.T) {
+	doctorSetup(t, "")
+	t.Setenv("STRADDLE_API_KEY", "doctor-fixture-key")
+	api := &fakeStraddleAPI{acceptedKey: "doctor-fixture-key", accountsStatus: http.StatusOK}
+	t.Setenv("STRADDLE_BASE_URL", api.start(t).URL)
+
+	stdout, _, err := runDoctor(t, []string{"doctor", "--json", "--fail-on=warn"})
+	if err != nil {
+		t.Fatalf("doctor: %v", err)
+	}
+	if got := api.takeRequests(); len(got) != 1 || got[0] != "GET /" {
+		t.Fatalf("requests = %q, want only GET /", got)
+	}
+	report := decodeDoctorReport(t, stdout)
+	for _, key := range []string{"auth_verification", "capabilities", "environment_conflict"} {
+		if _, ok := report[key]; ok {
+			t.Errorf("default doctor reported %s = %v", key, report[key])
+		}
+	}
+	if creds, _ := report["credentials"].(string); !strings.HasPrefix(creds, "present, not verified") {
+		t.Errorf("credentials = %q, want present, not verified", creds)
+	}
+}
+
+// TestDoctorVerifyAuth checks that --verify-auth tells valid, invalid and
+// wrong-environment keys apart, reports the capabilities the API exposes
+// for platform and direct accounts without guessing, follows the
+// Straddle-Account-Id policy, bypasses the response cache, never prints the
+// key, and trips --fail-on when verification fails.
+func TestDoctorVerifyAuth(t *testing.T) {
+	const key = "doctor-doctor-doctor"
+	type capabilities struct {
+		Charges   *string `json:"charges"`
+		Payouts   *string `json:"payouts"`
+		Embed     *bool   `json:"embed"`
+		AccountID *string `json:"account_id"`
+	}
+	str := func(s string) *string { return &s }
+	yes, no := true, false
+
+	tests := []struct {
+		name         string
+		platform     string
+		args         []string
+		target       *fakeStraddleAPI
+		other        *fakeStraddleAPI // other official environment; nil when the target is not an official origin
+		wantStatus   string
+		wantKeyOther bool
+		wantCaps     capabilities
+		wantRequests []string
+		wantOther    []string
+		wantHuman    []string
+	}{
+		{
+			name:         "Embed platform key reports the first account's payment types",
+			target:       &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusOK},
+			wantStatus:   "valid",
+			wantCaps:     capabilities{Charges: str("active"), Payouts: str("inactive"), Embed: &yes, AccountID: str("acct_first")},
+			wantRequests: []string{"GET /", "GET /v1/accounts", "GET /v1/account_settings/acct_first"},
+			wantHuman:    []string{"OK Credentials: verified: authenticated GET /v1/accounts", "Capabilities: charges=active payouts=inactive embed=true", "account_id: acct_first"},
+		},
+		{
+			name:         "acting account's payment types, with no account header on platform reads",
+			platform:     "integration_type = 'saas'\ncurrent_account = 'acct_acting'\n",
+			target:       &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusOK},
+			wantStatus:   "valid",
+			wantCaps:     capabilities{Charges: str("active"), Payouts: str("inactive"), Embed: &yes, AccountID: str("acct_acting")},
+			wantRequests: []string{"GET /", "GET /v1/accounts", "GET /v1/account_settings/acct_acting"},
+		},
+		{
+			name:         "unavailable account settings leave payment types unknown",
+			target:       &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusOK, settingsStatus: http.StatusNotFound},
+			wantStatus:   "valid",
+			wantCaps:     capabilities{Embed: &yes, AccountID: str("acct_first")},
+			wantRequests: []string{"GET /", "GET /v1/accounts", "GET /v1/account_settings/acct_first"},
+		},
+		{
+			name:         "direct account key is verified through customers",
+			platform:     "integration_type = 'account'\n",
+			target:       &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusForbidden},
+			wantStatus:   "valid",
+			wantCaps:     capabilities{Embed: &no},
+			wantRequests: []string{"GET /", "GET /v1/accounts", "GET /v1/customers"},
+			wantHuman:    []string{"OK Credentials: verified: authenticated GET /v1/customers", "Capabilities: charges=unknown payouts=unknown embed=false"},
+		},
+		{
+			name:         "customers read follows the acting account policy",
+			platform:     "integration_type = 'saas'\ncurrent_account = 'acct_acting'\n",
+			target:       &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusForbidden},
+			wantStatus:   "valid",
+			wantCaps:     capabilities{Embed: &no},
+			wantRequests: []string{"GET /", "GET /v1/accounts", "GET /v1/customers Straddle-Account-Id=acct_acting"},
+		},
+		{
+			name:         "invalid key at an origin outside the official environments",
+			target:       &fakeStraddleAPI{acceptedKey: "another-key", accountsStatus: http.StatusOK},
+			wantStatus:   "invalid",
+			wantRequests: []string{"GET /", "GET /v1/accounts"},
+			wantHuman:    []string{"FAIL Credentials: invalid: GET /v1/accounts returned HTTP 401 (Unauthorized: Request refused.)"},
+		},
+		{
+			name:         "invalid key rejected by both environments",
+			target:       &fakeStraddleAPI{acceptedKey: "another-key", accountsStatus: http.StatusOK},
+			other:        &fakeStraddleAPI{acceptedKey: "third-key", accountsStatus: http.StatusOK},
+			wantStatus:   "invalid",
+			wantRequests: []string{"GET /", "GET /v1/accounts"},
+			wantOther:    []string{"GET /v1/accounts"},
+		},
+		{
+			name:         "key issued for the other environment",
+			target:       &fakeStraddleAPI{acceptedKey: "another-key", accountsStatus: http.StatusOK},
+			other:        &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusForbidden},
+			wantStatus:   "wrong_environment",
+			wantKeyOther: true,
+			wantRequests: []string{"GET /", "GET /v1/accounts"},
+			wantOther:    []string{"GET /v1/accounts"},
+			wantHuman:    []string{"FAIL Credentials: wrong environment: the key authenticates against "},
+		},
+		{
+			name:         "unexpected status is a probe failure",
+			target:       &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusNotFound},
+			wantStatus:   "error",
+			wantRequests: []string{"GET /", "GET /v1/accounts"},
+			wantHuman:    []string{"FAIL Credentials: error: GET /v1/accounts returned HTTP 404"},
+		},
+		{
+			name:       "dry run sends no requests and verifies nothing",
+			args:       []string{"--dry-run"},
+			target:     &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusOK},
+			wantStatus: "skipped",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			home := filepath.Dir(doctorSetup(t, ""))
+			t.Setenv("STRADDLE_API_KEY", key)
+			if tc.platform != "" {
+				if err := os.WriteFile(filepath.Join(home, "platform.toml"), []byte(tc.platform), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			target := tc.target.start(t)
+			t.Setenv("STRADDLE_BASE_URL", target.URL)
+			original := otherStraddleEnvironment
+			t.Cleanup(func() { otherStraddleEnvironment = original })
+			otherStraddleEnvironment = map[string]straddleEnvironment{}
+			otherOrigin := ""
+			if tc.other != nil {
+				otherOrigin = tc.other.start(t).URL
+				otherStraddleEnvironment[target.URL] = straddleEnvironment{name: "production", origin: otherOrigin}
+			}
+			wantKeyOrigin := ""
+			if tc.wantKeyOther {
+				wantKeyOrigin = otherOrigin
+			}
+			healthy := tc.wantStatus == "valid"
+			wantFail := !healthy && tc.wantStatus != "skipped"
+
+			for run := range 2 {
+				args := append([]string{"doctor", "--verify-auth", "--json", "--fail-on=error"}, tc.args...)
+				stdout, stderr, err := runDoctor(t, args)
+				if strings.Contains(stdout+stderr, key) {
+					t.Fatalf("doctor printed the API key:\n%s\n%s", stdout, stderr)
+				}
+				if (err != nil) != wantFail {
+					t.Fatalf("run %d: --fail-on=error err = %v, want failure %v", run, err, wantFail)
+				}
+				var got struct {
+					Verification struct {
+						Status    string `json:"status"`
+						Origin    string `json:"origin"`
+						KeyOrigin string `json:"key_origin"`
+					} `json:"auth_verification"`
+					Capabilities capabilities `json:"capabilities"`
+				}
+				if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+					t.Fatalf("decode doctor report: %v\n%s", err, stdout)
+				}
+				if got.Verification.Status != tc.wantStatus {
+					t.Fatalf("run %d: auth_verification = %+v, want status %s", run, got.Verification, tc.wantStatus)
+				}
+				if got.Verification.Origin != target.URL {
+					t.Errorf("auth_verification.origin = %q, want %q", got.Verification.Origin, target.URL)
+				}
+				if got.Verification.KeyOrigin != wantKeyOrigin {
+					t.Errorf("auth_verification.key_origin = %q, want %q", got.Verification.KeyOrigin, wantKeyOrigin)
+				}
+				gotJSON, _ := json.Marshal(got.Capabilities)
+				wantJSON, _ := json.Marshal(tc.wantCaps)
+				if string(gotJSON) != string(wantJSON) {
+					t.Errorf("capabilities = %s, want %s", gotJSON, wantJSON)
+				}
+				// Each run reaches the API: the probes never replay the response cache.
+				if got := tc.target.takeRequests(); strings.Join(got, "\n") != strings.Join(tc.wantRequests, "\n") {
+					t.Errorf("run %d: target requests = %q, want %q", run, got, tc.wantRequests)
+				}
+				if tc.other != nil {
+					if got := tc.other.takeRequests(); strings.Join(got, "\n") != strings.Join(tc.wantOther, "\n") {
+						t.Errorf("run %d: other environment requests = %q, want %q", run, got, tc.wantOther)
+					}
+				}
+			}
+
+			stdout, _, err := runDoctor(t, append([]string{"doctor", "--verify-auth", "--fail-on=warn"}, tc.args...))
+			if healthy && err != nil {
+				t.Errorf("healthy --verify-auth tripped --fail-on=warn: %v\n%s", err, stdout)
+			}
+			for _, line := range tc.wantHuman {
+				if !strings.Contains(stdout, line) {
+					t.Errorf("human output missing %q:\n%s", line, stdout)
+				}
+			}
+		})
+	}
+}
+
+// TestDoctorReportsEnvironmentConflict checks that doctor names the
+// resolved origin when STRADDLE_BASE_URL overrides a STRADDLE_ENVIRONMENT
+// that selects another origin, and that every --fail-on level trips on it.
+func TestDoctorReportsEnvironmentConflict(t *testing.T) {
+	tests := []struct {
+		name         string
+		environment  string
+		wantConflict bool
+	}{
+		{name: "disagreeing STRADDLE_ENVIRONMENT", environment: "production", wantConflict: true},
+		{name: "only STRADDLE_BASE_URL"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			doctorSetup(t, "")
+			t.Setenv("STRADDLE_API_KEY", "doctor-fixture-key")
+			api := &fakeStraddleAPI{acceptedKey: "doctor-fixture-key", accountsStatus: http.StatusOK}
+			origin := api.start(t).URL
+			t.Setenv("STRADDLE_BASE_URL", origin)
+			t.Setenv("STRADDLE_ENVIRONMENT", tc.environment)
+
+			stdout, _, err := runDoctor(t, []string{"doctor", "--json"})
+			if err != nil {
+				t.Fatalf("doctor --json: %v", err)
+			}
+			conflict, ok := decodeDoctorReport(t, stdout)["environment_conflict"].(map[string]any)
+			if ok != tc.wantConflict {
+				t.Fatalf("environment_conflict = %v, want present %v", conflict, tc.wantConflict)
+			}
+			if tc.wantConflict {
+				want := map[string]any{"environment": "production", "environment_origin": "https://production.straddle.com", "resolved_origin": origin}
+				for k, v := range want {
+					if conflict[k] != v {
+						t.Errorf("environment_conflict.%s = %v, want %v", k, conflict[k], v)
+					}
+				}
+			}
+
+			stdout, _, _ = runDoctor(t, []string{"doctor"})
+			wantLine := "FAIL Environment Conflict: STRADDLE_BASE_URL overrides STRADDLE_ENVIRONMENT=production: requests go to " + origin + ", not https://production.straddle.com"
+			if strings.Contains(stdout, wantLine) != tc.wantConflict {
+				t.Errorf("human output conflict line present = %v, want %v:\n%s", !tc.wantConflict, tc.wantConflict, stdout)
+			}
+			for _, level := range []string{"error", "stale", "warn"} {
+				_, _, err := runDoctor(t, []string{"doctor", "--fail-on=" + level})
+				if (err != nil) != tc.wantConflict {
+					t.Errorf("--fail-on=%s err = %v, want failure %v", level, err, tc.wantConflict)
+				}
+			}
+		})
 	}
 }

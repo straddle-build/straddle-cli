@@ -458,8 +458,9 @@ command straddle customers update
   --status type=string default="" usage="Customer status (required explicitly, including with --stdin)"
   --stdin type=bool default="false" usage="Read request body as JSON from stdin"
 command straddle doctor
-  --fail-on type=string default="" usage="Exit non-zero when a health level is reached: stale, error. Default is never."
+  --fail-on type=string default="" usage="Exit non-zero at a health level or worse: error (any failure), stale (a failure or stale cache), warn (a failure, stale cache, or warning). Default is never."
   --help type=bool default="false" usage="help for doctor"
+  --verify-auth type=bool default="false" usage="Verify the credentials with live read-only API requests and report the charges, payouts, and embed capabilities"
 command straddle events
   --help type=bool default="false" usage="help for events"
 command straddle events tail
