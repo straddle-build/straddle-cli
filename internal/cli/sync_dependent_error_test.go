@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/straddle-build/straddle-cli/internal/store"
@@ -326,6 +327,171 @@ func TestSyncDependentParentQueryError(t *testing.T) {
 				}
 			} else if res.Err != nil {
 				t.Errorf("Err = %v, want nil for empty parent table", res.Err)
+			}
+		})
+	}
+}
+
+func corruptAccountsParentSchema(t *testing.T, dbPath string) {
+	t.Helper()
+	db, err := store.Open(dbPath, testStoreScope(t))
+	if err != nil {
+		t.Fatalf("seed store: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close seeded store: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer raw.Close()
+
+	stmts := []string{
+		`DROP TABLE accounts`,
+		`CREATE TABLE accounts (scope_environment TEXT, scope_account TEXT, data JSON)`,
+		`DROP TABLE resources`,
+		`CREATE TABLE resources (scope_environment TEXT, scope_account TEXT, resource_type TEXT, data JSON, synced_at DATETIME, updated_at DATETIME)`,
+	}
+	for _, stmt := range stmts {
+		if _, err := raw.Exec(stmt); err != nil {
+			t.Fatalf("corrupt schema (%s): %v", stmt, err)
+		}
+	}
+}
+
+func TestSyncDependentParentQueryFailureCLI(t *testing.T) {
+	cases := []struct {
+		name           string
+		corrupt        bool
+		args           []string
+		humanFriendly  bool
+		wantNonZero    bool
+		wantSuccess    int
+		wantErrored    int
+		wantWarned     int
+		wantResources  int
+		wantStdoutSub  string
+		wantNoStdSub   string
+		wantStderrSubs []string
+	}{
+		{
+			name:          "corrupted_schema_dependent_alone_exits_nonzero",
+			corrupt:       true,
+			args:          []string{"--resources", "capability_requests"},
+			wantNonZero:   true,
+			wantSuccess:   0,
+			wantErrored:   1,
+			wantWarned:    0,
+			wantResources: 1,
+		},
+		{
+			name:          "corrupted_schema_with_flat_success_warns_default_policy",
+			corrupt:       true,
+			args:          []string{"--resources", "customers,capability_requests"},
+			wantNonZero:   false,
+			wantSuccess:   1,
+			wantErrored:   1,
+			wantWarned:    0,
+			wantResources: 2,
+			wantStdoutSub: `"reason":"exit_policy_default_changed"`,
+		},
+		{
+			name:          "corrupted_schema_with_flat_success_strict_exits_nonzero",
+			corrupt:       true,
+			args:          []string{"--resources", "customers,capability_requests", "--strict"},
+			wantNonZero:   true,
+			wantSuccess:   1,
+			wantErrored:   1,
+			wantWarned:    0,
+			wantResources: 2,
+			wantNoStdSub:  `"reason":"exit_policy_default_changed"`,
+		},
+		{
+			name:           "corrupted_schema_human_friendly_writes_error_to_stderr",
+			corrupt:        true,
+			args:           []string{"--resources", "capability_requests", "--human-friendly"},
+			humanFriendly:  true,
+			wantNonZero:    true,
+			wantStderrSubs: []string{"capability_requests: error: querying parent table accounts:", "no such column: id"},
+		},
+		{
+			name:          "empty_parent_table_dependent_alone_skips_cleanly",
+			corrupt:       false,
+			args:          []string{"--resources", "capability_requests"},
+			wantNonZero:   false,
+			wantSuccess:   1,
+			wantErrored:   0,
+			wantWarned:    0,
+			wantResources: 1,
+		},
+		{
+			name:           "empty_parent_table_human_friendly_skips_to_stderr",
+			corrupt:        false,
+			args:           []string{"--resources", "capability_requests", "--human-friendly"},
+			humanFriendly:  true,
+			wantNonZero:    false,
+			wantStderrSubs: []string{"capability_requests: skipping (parent table accounts is empty, sync it first)"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var depCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/v1/customers" {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`[]`))
+					return
+				}
+				depCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer server.Close()
+
+			dbPath := filepath.Join(t.TempDir(), "data.db")
+			if tc.corrupt {
+				corruptAccountsParentSchema(t, dbPath)
+			}
+
+			res := runSyncCommand(t, dbPath, server.URL, tc.args...)
+
+			if got := depCalls.Load(); got != 0 {
+				t.Errorf("unexpected dependent HTTP calls = %d, want 0", got)
+			}
+			if tc.wantNonZero && res.exitCode == 0 {
+				t.Errorf("exitCode = 0, want non-zero\nstdout: %s\nstderr: %s", res.stdout, res.stderr)
+			}
+			if !tc.wantNonZero && res.exitCode != 0 {
+				t.Errorf("exitCode = %d, want 0\nstdout: %s\nstderr: %s", res.exitCode, res.stdout, res.stderr)
+			}
+
+			if tc.humanFriendly {
+				if len(bytes.TrimSpace(res.stdout)) != 0 {
+					t.Errorf("human-friendly stdout = %q, want empty", string(res.stdout))
+				}
+				for _, sub := range tc.wantStderrSubs {
+					if !bytes.Contains(res.stderr, []byte(sub)) {
+						t.Errorf("stderr missing %q\nstderr: %s", sub, res.stderr)
+					}
+				}
+				return
+			}
+
+			decodeSyncNDJSONLines(t, res.stdout)
+			summary := parseSyncSummary(t, res.stdout)
+			if summary.Success != tc.wantSuccess || summary.Errored != tc.wantErrored || summary.Warned != tc.wantWarned || summary.Resources != tc.wantResources {
+				t.Errorf("sync_summary = {success:%d errored:%d warned:%d resources:%d}, want {success:%d errored:%d warned:%d resources:%d}\nstdout: %s",
+					summary.Success, summary.Errored, summary.Warned, summary.Resources,
+					tc.wantSuccess, tc.wantErrored, tc.wantWarned, tc.wantResources, res.stdout)
+			}
+			if tc.wantStdoutSub != "" && !bytes.Contains(res.stdout, []byte(tc.wantStdoutSub)) {
+				t.Errorf("stdout missing %q\nstdout: %s", tc.wantStdoutSub, res.stdout)
+			}
+			if tc.wantNoStdSub != "" && bytes.Contains(res.stdout, []byte(tc.wantNoStdSub)) {
+				t.Errorf("stdout unexpectedly contains %q\nstdout: %s", tc.wantNoStdSub, res.stdout)
 			}
 		})
 	}
