@@ -295,7 +295,7 @@ func TestCapabilityRequestsListLocalAndOfflineFallbackPaymentTypesOnlyAfterSync(
 			_, _ = w.Write([]byte(`{"data":[{"id":"` + accountID + `"}]}`))
 		case "/v1/accounts/" + accountID + "/capability_requests":
 			_, _ = w.Write([]byte(`{"data":[` +
-				`{"id":"cr-chg-only","account_id":"` + accountID + `","category":"payment_type","type":"charges","status":"active","enable":true,"settings":{"max_amount":10000,"daily_amount":50000,"monthly_amount":100000,"monthly_count":100},"created_at":"2026-01-15T12:00:00Z","updated_at":"2026-01-15T12:00:00Z"},` +
+				`{"id":"cr-chg-only","account_id":"` + accountID + `","category":"payment_type","Type":"charges","status":"active","enable":true,"settings":{"max_amount":10000,"daily_amount":50000,"monthly_amount":100000,"monthly_count":100},"created_at":"2026-01-15T12:00:00Z","updated_at":"2026-01-15T12:00:00Z"},` +
 				`{"id":"cr-pay-only","account_id":"` + accountID + `","category":"payment_type","type":"payouts","status":"in_review","enable":true,"settings":{"max_amount":5000,"daily_amount":25000,"monthly_amount":50000,"monthly_count":50},"created_at":"2026-01-15T12:00:00Z","updated_at":"2026-01-15T12:00:00Z"}` +
 				`],"meta":{"api_request_id":"req-pay-only","api_request_timestamp":"2026-01-15T12:00:00Z","page_number":1,"page_size":100,"max_page_size":1000},"response_type":"array"}`))
 		default:

@@ -54,6 +54,8 @@ func TestListAccountCapabilityRequestsIncludesDispatchedPaymentCapabilitiesAndEx
 		{"charges", "cr-chg-b", `{"id":"cr-chg-b","account_id":"acct-b","parent_id":"acct-b","type":"charges","status":"active"}`},
 		{"payouts", "cr-pay-b", `{"id":"cr-pay-b","account_id":"acct-b","parent_id":"acct-b","type":"payouts","status":"active"}`},
 
+		{"charges", "charges", `<html>err</html>`},
+
 		// Real Charge and Payout payment rows (schema-compliant and adversarial synthetic shapes).
 		{"charges", "chg-real-1", `{"id":"chg-real-1","paykey":"pk_1","amount":10000,"currency":"USD","payment_date":"2026-01-15","status":"paid"}`},
 		{"payouts", "pay-real-1", `{"id":"pay-real-1","paykey":"pk_2","amount":5000,"currency":"USD","payment_date":"2026-01-15","status":"paid"}`},
@@ -66,6 +68,7 @@ func TestListAccountCapabilityRequestsIncludesDispatchedPaymentCapabilitiesAndEx
 		// Mismatched discriminator under charges/payouts must not match.
 		{"charges", "cr-wrong-bucket-1", `{"id":"cr-wrong-bucket-1","account_id":"acct-a","type":"payouts","status":"active"}`},
 		{"payouts", "cr-wrong-bucket-2", `{"id":"cr-wrong-bucket-2","account_id":"acct-a","type":"charges","status":"active"}`},
+		{"charges", "cr-null-type", `{"id":"cr-null-type","account_id":"acct-a","type":null,"Type":"charges"}`},
 	}
 
 	for _, row := range seed {
@@ -118,8 +121,9 @@ func TestListAccountCapabilityRequestsDeduplicationTieBreakAndOwnership(t *testi
 		}
 	}
 
-	t1 := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
-	t2 := t1.Add(time.Minute)
+	// The clock rolls back, but the second write is ten minutes newer.
+	t1 := time.Date(2026, 11, 1, 1, 55, 0, 0, time.FixedZone("EDT", -4*60*60))
+	t2 := time.Date(2026, 11, 1, 1, 5, 0, 0, time.FixedZone("EST", -5*60*60))
 
 	if err := s.Upsert("charges", "cr-newer-canonical", json.RawMessage(`{"id":"cr-newer-canonical","account_id":"acct-1","type":"charges","status":"stale"}`)); err != nil {
 		t.Fatal(err)
@@ -136,7 +140,7 @@ func TestListAccountCapabilityRequestsDeduplicationTieBreakAndOwnership(t *testi
 	if err := s.Upsert("payouts", "cr-newer-dispatched", json.RawMessage(`{"id":"cr-newer-dispatched","account_id":"acct-1","type":"payouts","status":"fresh"}`)); err != nil {
 		t.Fatal(err)
 	}
-	setUpdatedAt("capability_requests", "cr-newer-dispatched", t1)
+	setUpdatedAt("capability_requests", "cr-newer-dispatched", t1.In(time.FixedZone("+0545", 5*3600+45*60)))
 	setUpdatedAt("payouts", "cr-newer-dispatched", t2)
 
 	for _, rt := range []string{"payouts", "capability-requests", "capability_requests"} {
