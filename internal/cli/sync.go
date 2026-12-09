@@ -135,9 +135,6 @@ Resource scoping:
 				if c.Config == nil {
 					return fmt.Errorf("--path-context requires a loaded config (no Config attached to client)")
 				}
-				if c.Config.TemplateVars == nil {
-					c.Config.TemplateVars = map[string]string{}
-				}
 				// Warn on keys outside endpointTemplateVarSet so typos
 				// (e.g. --path-context tneant=...) surface immediately
 				// instead of silently producing a run that used the
@@ -147,7 +144,7 @@ Resource scoping:
 					if !endpointTemplateVarSet[k] {
 						fmt.Fprintf(os.Stderr, "warning: --path-context key %q is not a known endpoint placeholder; this value will not be substituted into any request path\n", k)
 					}
-					c.Config.TemplateVars[k] = v
+					c.Config.SetRuntimeTemplateVar(k, v)
 				}
 			}
 
@@ -157,7 +154,7 @@ Resource scoping:
 
 			var templateVars map[string]string
 			if c.Config != nil {
-				templateVars = c.Config.TemplateVars
+				templateVars = c.Config.EffectiveTemplateVars()
 			}
 			scope, err := storeScopeFor(cmd.Context(), c.BaseURL, templateVars)
 			if err != nil {

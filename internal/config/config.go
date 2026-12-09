@@ -33,6 +33,11 @@ type Config struct {
 	// never persist a runtime-only override (e.g. a verify-mode mock URL) to
 	// config.toml — same invariant as envAPIKey/envPolling*.
 	envBaseURL string
+	// envEnvironment holds the STRADDLE_ENVIRONMENT environment override. Kept
+	// separate from the TOML-serialized TemplateVars["environment"] so
+	// SaveTokens/ClearTokens never persist a runtime-only override to
+	// config.toml — same invariant as envAPIKey/envBaseURL/envPolling*.
+	envEnvironment string
 	// PollingURL and PollingToken locate and authenticate the notification
 	// polling endpoint shown in the Straddle dashboard (`events tail`). The
 	// token authenticates only that endpoint, never the Straddle API.
@@ -114,16 +119,16 @@ func Load(configPath string) (*Config, error) {
 	if cfg.TemplateVars == nil {
 		cfg.TemplateVars = map[string]string{}
 	}
-	// STRADDLE_ENVIRONMENT overrides the file value only when set, matching
+	// STRADDLE_ENVIRONMENT overrides the file value only at runtime, matching
 	// the env>config convention every other override in this file follows.
-	// When it is unset, the value loaded from [template_vars] in config.toml
-	// is preserved — defaulting to "sandbox" only when neither the file nor
-	// the env var provided one, so first-run behavior is unchanged and a
-	// user's configured environment survives a save that runs without the
-	// env var exported (auth set-token / auth logout).
+	// Keep the override out of TemplateVars so SaveTokens/ClearTokens never
+	// overwrite a saved environment on disk. Default missing or blank file
+	// values to "sandbox" so first-run behavior and empty entries both resolve
+	// to a valid host.
 	if v := strings.TrimSpace(os.Getenv("STRADDLE_ENVIRONMENT")); v != "" {
-		cfg.TemplateVars["environment"] = normalizeEndpointTemplateValue(v)
-	} else if _, ok := cfg.TemplateVars["environment"]; !ok {
+		cfg.envEnvironment = normalizeEndpointTemplateValue(v)
+	}
+	if strings.TrimSpace(cfg.TemplateVars["environment"]) == "" {
 		cfg.TemplateVars["environment"] = "sandbox"
 	}
 	return cfg, nil
@@ -234,6 +239,42 @@ func (c *Config) EffectiveBaseURL() string {
 		return c.envBaseURL
 	}
 	return c.BaseURL
+}
+
+// EffectiveTemplateVars returns the template variables requests use,
+// preferring the STRADDLE_ENVIRONMENT runtime override over the config file's
+// template_vars["environment"] and falling back to "sandbox" when the
+// configured environment is blank. The override lives in an unexported field
+// so SaveTokens/ClearTokens never persist a runtime-only value to disk.
+func (c *Config) EffectiveTemplateVars() map[string]string {
+	envVal, hasEnv := c.TemplateVars["environment"]
+	needsBlankFallback := hasEnv && strings.TrimSpace(envVal) == ""
+	if c.envEnvironment == "" && !needsBlankFallback {
+		return c.TemplateVars
+	}
+	out := make(map[string]string, len(c.TemplateVars)+1)
+	for k, v := range c.TemplateVars {
+		out[k] = v
+	}
+	if c.envEnvironment != "" {
+		out["environment"] = c.envEnvironment
+	} else {
+		out["environment"] = "sandbox"
+	}
+	return out
+}
+
+// SetRuntimeTemplateVar applies a call-site template override (such as
+// `sync --path-context`) that wins over both config.toml and
+// STRADDLE_ENVIRONMENT for the current process.
+func (c *Config) SetRuntimeTemplateVar(key, value string) {
+	if c.TemplateVars == nil {
+		c.TemplateVars = map[string]string{}
+	}
+	c.TemplateVars[key] = value
+	if key == "environment" {
+		c.envEnvironment = value
+	}
 }
 
 func (c *Config) SaveTokens(clientID, clientSecret, accessToken, refreshToken string, expiry time.Time) error {
