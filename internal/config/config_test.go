@@ -73,6 +73,65 @@ func TestLoad_BaseURLTransportPolicy(t *testing.T) {
 	}
 }
 
+// TestEnvironmentConflict pins when STRADDLE_BASE_URL silently overrides a
+// STRADDLE_ENVIRONMENT that selects a different origin: only both runtime
+// overrides can conflict, and agreeing or templated values never do.
+func TestEnvironmentConflict(t *testing.T) {
+	cases := []struct {
+		name        string
+		file        string
+		baseURL     string
+		environment string
+		want        *EnvironmentConflict
+	}{
+		{name: "neither set"},
+		{name: "only STRADDLE_BASE_URL", baseURL: "http://127.0.0.1:4010"},
+		{name: "only STRADDLE_ENVIRONMENT", environment: "production"},
+		{name: "saved base_url with STRADDLE_ENVIRONMENT", file: "base_url = 'http://127.0.0.1:4010'\n", environment: "production"},
+		{name: "templated base URL follows the environment", baseURL: "https://{environment}.straddle.com", environment: "production"},
+		{name: "concrete base URL matching the environment", baseURL: "https://production.straddle.com", environment: "production"},
+		{name: "origin comparison ignores case and path", baseURL: "https://Production.Straddle.com/v1/", environment: "production"},
+		{
+			name:        "official base URL for the other environment",
+			baseURL:     "https://sandbox.straddle.com",
+			environment: "production",
+			want:        &EnvironmentConflict{Environment: "production", EnvironmentOrigin: "https://production.straddle.com", ResolvedOrigin: "https://sandbox.straddle.com"},
+		},
+		{
+			name:        "local mock server",
+			baseURL:     "http://127.0.0.1:4010/",
+			environment: "sandbox",
+			want:        &EnvironmentConflict{Environment: "sandbox", EnvironmentOrigin: "https://sandbox.straddle.com", ResolvedOrigin: "http://127.0.0.1:4010"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STRADDLE_API_KEY", "")
+			t.Setenv("STRADDLE_CONFIG", "")
+			t.Setenv("STRADDLE_BASE_URL", tc.baseURL)
+			t.Setenv("STRADDLE_ENVIRONMENT", tc.environment)
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte(tc.file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			got, ok := cfg.EnvironmentConflict()
+			if tc.want == nil {
+				if ok {
+					t.Fatalf("EnvironmentConflict() = %+v, want no conflict", got)
+				}
+				return
+			}
+			if !ok || got != *tc.want {
+				t.Fatalf("EnvironmentConflict() = %+v, %v; want %+v, true", got, ok, *tc.want)
+			}
+		})
+	}
+}
+
 // TestAuthSourceMatchesSentCredential pins AuthSource to the credential
 // AuthHeader sends, from Load onward. The response cache key reads the label
 // before the first request; auth status and doctor read it after.

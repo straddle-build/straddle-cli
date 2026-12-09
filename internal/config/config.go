@@ -14,6 +14,10 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
+// defaultBaseURL is the Straddle API base URL. STRADDLE_ENVIRONMENT or
+// template_vars.environment selects its host.
+const defaultBaseURL = "https://{environment}.straddle.com"
+
 type Config struct {
 	BaseURL        string            `toml:"base_url"`
 	AuthHeaderVal  string            `toml:"auth_header"`
@@ -74,7 +78,7 @@ func checkConfigParent(path string) error {
 
 func Load(configPath string) (*Config, error) {
 	cfg := &Config{
-		BaseURL: "https://{environment}.straddle.com",
+		BaseURL: defaultBaseURL,
 	}
 
 	// Resolve config path
@@ -297,6 +301,46 @@ func (c *Config) EffectiveTemplateVars() map[string]string {
 		out["environment"] = "sandbox"
 	}
 	return out
+}
+
+// EnvironmentConflict describes a STRADDLE_BASE_URL override that sends
+// requests to a different origin than the Straddle environment
+// STRADDLE_ENVIRONMENT selects, so the environment variable has no effect.
+type EnvironmentConflict struct {
+	// Environment is the STRADDLE_ENVIRONMENT value.
+	Environment string
+	// EnvironmentOrigin is the origin STRADDLE_ENVIRONMENT selects.
+	EnvironmentOrigin string
+	// ResolvedOrigin is the origin requests target, taken from
+	// STRADDLE_BASE_URL.
+	ResolvedOrigin string
+}
+
+// EnvironmentConflict reports whether STRADDLE_BASE_URL and
+// STRADDLE_ENVIRONMENT are both set and select different origins. A
+// STRADDLE_BASE_URL containing {environment} takes its host from
+// STRADDLE_ENVIRONMENT, so it never conflicts. Only the runtime overrides
+// are compared: a base_url saved in config.toml is the user's chosen target.
+func (c *Config) EnvironmentConflict() (EnvironmentConflict, bool) {
+	if c.envBaseURL == "" || c.envEnvironment == "" || strings.Contains(c.envBaseURL, "{environment}") {
+		return EnvironmentConflict{}, false
+	}
+	conflict := EnvironmentConflict{
+		Environment:       c.envEnvironment,
+		EnvironmentOrigin: urlOrigin(strings.ReplaceAll(defaultBaseURL, "{environment}", c.envEnvironment)),
+		ResolvedOrigin:    urlOrigin(c.envBaseURL),
+	}
+	return conflict, conflict.EnvironmentOrigin != conflict.ResolvedOrigin
+}
+
+// urlOrigin returns the lowercase scheme://host[:port] of raw, or raw itself
+// when it has no parsable host, so an unusable URL never matches an origin.
+func urlOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
 // SetRuntimeTemplateVar applies a call-site template override (such as
