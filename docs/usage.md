@@ -82,7 +82,7 @@ The default base URL is `https://{environment}.straddle.com`. `STRADDLE_ENVIRONM
 | Sandbox | `https://sandbox.straddle.com` | Sandbox API key |
 | Production | `https://production.straddle.com` | Production API key |
 
-`STRADDLE_BASE_URL` overrides the base URL. An existing override continues to control the target even after you change `STRADDLE_ENVIRONMENT`. API targets require HTTPS, with HTTP allowed for loopback test servers.
+`STRADDLE_BASE_URL` overrides the base URL. An existing override continues to control the target even after you change `STRADDLE_ENVIRONMENT`; `straddle doctor` reports an environment conflict when the two select different origins. API targets require HTTPS, with HTTP allowed for loopback test servers.
 
 ### Set request headers
 
@@ -260,8 +260,8 @@ Use the following checks for common failures.
 
 | Symptom | Next step |
 | --- | --- |
-| Authentication error or HTTP `401` | Use `straddle doctor` to inspect credential presence and the selected target. Confirm that the key belongs to that environment. |
-| Request reaches the wrong environment | Inspect `STRADDLE_ENVIRONMENT` and any `STRADDLE_BASE_URL` override. |
+| Authentication error or HTTP `401` | Run `straddle doctor --verify-auth` to confirm the key authenticates against the selected target. A `wrong_environment` result names the environment that accepts the key. |
+| Request reaches the wrong environment | Run `straddle doctor` and look for an environment conflict, then unset `STRADDLE_BASE_URL` or `STRADDLE_ENVIRONMENT`. |
 | Platform request returns HTTP `403` or unexpected account data | Inspect `straddle setup` and `straddle use-account`, then check the account-scoping rules for that operation. |
 | Local search or reconciliation is empty | Sync the selected environment and acting account, then inspect the sync summary. |
 | A payment cannot be cancelled | Read its current status. A payment in `pending` or a later state is locked. |
