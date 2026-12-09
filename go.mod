@@ -14,7 +14,7 @@ require modernc.org/sqlite v1.63.0
 
 require (
 	github.com/mattn/go-isatty v0.0.24
-	github.com/mattn/go-runewidth v0.0.30
+	github.com/mattn/go-runewidth v0.0.31
 	github.com/spf13/pflag v1.0.10
 )
 
