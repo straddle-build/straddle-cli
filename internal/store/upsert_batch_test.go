@@ -423,6 +423,34 @@ func TestUpsertBatch_SetsCapabilityRequestsParentID(t *testing.T) {
 	}
 }
 
+func TestUpsertBatch_PopulatesCapabilityRequestsFromAccountID(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "data.db")
+	s, err := Open(dbPath, testScope)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer s.Close()
+
+	items := []json.RawMessage{
+		json.RawMessage(`{"id": "cr-live-001", "account_id": "acct-live-001"}`),
+		json.RawMessage(`{"id": "cr-live-002", "account_id": "acct-live-001"}`),
+		json.RawMessage(`{"id":"empty","accounts_id":"","account_id":"","parent_id":"acct-live-001"}`),
+		json.RawMessage(`{"id":"null","account_id":null,"parent_id":"acct-live-001"}`),
+		json.RawMessage(`{"id":"missing","parent_id":"acct-live-001"}`),
+	}
+	if _, _, err := s.UpsertBatch("capability_requests", items); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+
+	var matched int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM "capability_requests" WHERE accounts_id = ?`, "acct-live-001").Scan(&matched); err != nil {
+		t.Fatalf("count by accounts_id: %v", err)
+	}
+	if matched != len(items) {
+		t.Fatalf("accounts_id=acct-live-001 count = %d, want %d", matched, len(items))
+	}
+}
+
 // TestUpsertBatch_PopulatesOnboardTable verifies that UpsertBatch
 // dispatches paginated items into both the generic resources table AND the
 // typed onboard table. Regression for issue #268: before the fix, paginated

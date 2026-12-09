@@ -1323,10 +1323,30 @@ func (s *Store) List(resourceType string, limit int) ([]json.RawMessage, error) 
 	if limit <= 0 {
 		limit = -1
 	}
-	rows, err := s.db.Query(
+	return collectResourceRows(s.db.Query(
 		`SELECT data FROM resources WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? ORDER BY updated_at DESC LIMIT ?`,
 		s.scope.Environment, s.scope.Account, resourceType, limit,
-	)
+	))
+}
+
+// ListAccountCapabilityRequests includes write-through rows from older CLIs.
+// Pick the latest stored copy before applying ownership so a superseded row
+// cannot make the same request visible under two accounts.
+func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessage, error) {
+	return collectResourceRows(s.db.Query(`
+		WITH versions AS (
+			SELECT data, updated_at, row_number() OVER (
+				PARTITION BY id ORDER BY updated_at DESC, resource_type DESC
+			) AS version
+			FROM resources WHERE scope_environment = ? AND scope_account = ?
+			  AND resource_type IN ('capability_requests', 'capability-requests')
+		)
+		SELECT data FROM versions WHERE version = 1 AND coalesce(
+			nullif(data ->> '$.accounts_id', ''), nullif(data ->> '$.account_id', ''), data ->> '$.parent_id'
+		) = ? ORDER BY updated_at DESC`, s.scope.Environment, s.scope.Account, accountID))
+}
+
+func collectResourceRows(rows *sql.Rows, err error) ([]json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -1546,19 +1566,37 @@ func (s *Store) UpsertAccounts(data json.RawMessage) error {
 	return tx.Commit()
 }
 
+// Sync supplies parent_id, while live responses identify the same owner as
+// account_id. Normalize before writing either projection (including FTS).
+func normalizeCapabilityRequest(tx *sql.Tx, obj map[string]any, data json.RawMessage) (json.RawMessage, error) {
+	var owner string
+	for _, key := range []string{"accounts_id", "account_id", "parent_id"} {
+		if id, ok := lookupFieldValue(obj, key).(string); ok && id != "" {
+			owner = id
+			break
+		}
+	}
+	if owner == "" {
+		obj["accounts_id"] = nil // An unknown owner cannot satisfy the typed table's NOT NULL constraint.
+		return data, nil
+	}
+	obj["accounts_id"] = owner
+	if parent, _ := obj["parent_id"].(string); parent != "" {
+		return data, nil
+	}
+	obj["parent_id"] = owner
+	// Patch only parent_id; re-encoding obj would round large JSON numbers.
+	var normalized []byte
+	err := tx.QueryRow(`SELECT json_set(?, '$.parent_id', ?)`, string(data), owner).Scan(&normalized)
+	return normalized, err
+}
+
 // upsertCapabilityRequestsTx writes the typed-table portion of a capability_requests upsert
 // inside an existing transaction. The caller is responsible for the generic
 // resources insert (via upsertGenericResourceTx) and for committing the tx.
 // Splitting this out lets UpsertBatch dispatch typed inserts per item without
 // opening a per-item transaction.
 func (s *Store) upsertCapabilityRequestsTx(tx *sql.Tx, id string, obj map[string]any, data json.RawMessage) error {
-	// Dependent-synced under accounts: items carry parent_id (the owning
-	// account), not accounts_id. Fall back so the NOT NULL FK is satisfied and
-	// the row lands in the typed table, not only the generic resources table.
-	accountsID := lookupFieldValue(obj, "accounts_id")
-	if accountsID == nil {
-		accountsID = lookupFieldValue(obj, "parent_id")
-	}
 	if _, err := tx.Exec(
 		`INSERT INTO "capability_requests" ("scope_environment", "scope_account", "id", "accounts_id", "data", "synced_at", "parent_id")
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1566,7 +1604,7 @@ func (s *Store) upsertCapabilityRequestsTx(tx *sql.Tx, id string, obj map[string
 		s.scope.Environment,
 		s.scope.Account,
 		id,
-		accountsID,
+		obj["accounts_id"],
 		string(data),
 		time.Now(),
 		lookupFieldValue(obj, "parent_id"),
@@ -1597,6 +1635,10 @@ func (s *Store) UpsertCapabilityRequests(data json.RawMessage) error {
 	}
 	defer tx.Rollback()
 
+	data, err = normalizeCapabilityRequest(tx, obj, data)
+	if err != nil {
+		return err
+	}
 	if err := s.upsertGenericResourceTx(tx, "capability_requests", id, data); err != nil {
 		return err
 	}
@@ -3681,6 +3723,12 @@ func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, 
 			continue
 		}
 
+		if resourceType == "capability_requests" {
+			item, err = normalizeCapabilityRequest(tx, obj, item)
+			if err != nil {
+				return stored, extractFailures, fmt.Errorf("normalizing capability request %s: %w", id, err)
+			}
+		}
 		if err := s.upsertGenericResourceTx(tx, resourceType, id, item); err != nil {
 			// Return the running stored count rather than zero so callers
 			// inspecting partial progress on failure see what already

@@ -41,6 +41,6 @@ func init() {
 			{name: "type", usage: "Filter capability requests by the specific type of capability. (one of: charges, payouts, individuals, businesses, signed_agreement, internet)", enumSet: true, enum: []string{"charges", "payouts", "individuals", "businesses", "signed_agreement", "internet"}},
 		},
 		paginated: true,
-		resource:  "capability-requests",
+		resource:  "capability_requests",
 	})
 }
