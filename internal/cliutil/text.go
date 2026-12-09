@@ -8,6 +8,8 @@
 package cliutil
 
 import (
+	"bytes"
+	"encoding/base64"
 	"regexp"
 	"strings"
 	"time"
@@ -76,9 +78,11 @@ func LooksLikeAuthError(msg string) bool {
 // user-visible output and feedback logs. Branch order matters: Basic/Bearer
 // prefixes and key= query parameters must win before inner token patterns
 // so "Bearer eyJ..." redacts as one "[REDACTED]" rather than "Bearer [REDACTED]".
-var credPatterns = regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization\s*:\s*)?\bbasic\s+[a-z0-9_+/=-]+|\bbearer\s+[a-z0-9._+/=-]+|key=(?:[a-z0-9._+/=-]|%[0-9a-f]{2})+|\bsk_(?:live|test)_[a-z0-9_-]+|\bsk-[a-z0-9]{8,}|\bpk1\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*={0,2}|(?-i:\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}={0,2})|\b[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}={0,2}`)
+const basicTokenPattern = `[a-z0-9_*+/=-]+(?:\.[a-z0-9_*+/=-]+)*`
 
-var basicHeaderPrefix = regexp.MustCompile(`(?i)^((?:(?:proxy-)?authorization\s*:\s*)?)basic\s+([a-z0-9_+/=-]+)$`)
+var credPatterns = regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization\s*:\s*)?\bbasic\s+` + basicTokenPattern + `|\bbearer\s+[a-z0-9.*_+/=-]+|key=(?:[a-z0-9.*_+/=-]|%[0-9a-f]{2})+|\bsk_(?:live|test)_[a-z0-9_-]+|\bsk-[a-z0-9]{8,}|\bpk_(?:live|test)_[a-z0-9_*-]+|\bpk1\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*={0,2}|(?-i:\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}={0,2})|\b[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}={0,2}`)
+
+var basicHeaderPrefix = regexp.MustCompile(`(?i)^((?:(?:proxy-)?authorization\s*:\s*)?)basic\s+(` + basicTokenPattern + `)$`)
 
 func looksLikeBasicCredential(token string) bool {
 	upperAfterStart := false
@@ -88,7 +92,7 @@ func looksLikeBasicCredential(token string) bool {
 		switch {
 		case c >= '0' && c <= '9':
 			return true
-		case c == '+' || c == '/' || c == '=' || c == '_' || c == '-':
+		case c == '+' || c == '/' || c == '=':
 			return true
 		case c >= 'A' && c <= 'Z':
 			if i > 0 {
@@ -100,7 +104,20 @@ func looksLikeBasicCredential(token string) bool {
 	}
 	// Reject plain English words ("auth", "Auth") and all-caps acronyms ("AUTH", "HTTP")
 	// while catching mixed-case base64 tokens.
-	return hasLower && upperAfterStart
+	if hasLower && upperAfterStart {
+		return true
+	}
+	// Padded tokens matched '=' above. Unpadded user:pass can look like a word.
+	decoded, err := base64.RawStdEncoding.DecodeString(token)
+	if err != nil || bytes.IndexByte(decoded, ':') < 0 {
+		return false
+	}
+	for _, b := range decoded {
+		if b < ' ' || b > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 // RedactCredentials strips credential-shaped strings from s without
@@ -111,7 +128,7 @@ func RedactCredentials(s string) string {
 	return credPatterns.ReplaceAllStringFunc(s, func(match string) string {
 		if m := basicHeaderPrefix.FindStringSubmatch(match); m != nil {
 			headerPrefix, token := m[1], m[2]
-			if headerPrefix == "" && !looksLikeBasicCredential(token) {
+			if headerPrefix == "" && !looksLikeBasicCredential(token) && !credPatterns.MatchString(token) {
 				return match
 			}
 			return headerPrefix + "[REDACTED]"

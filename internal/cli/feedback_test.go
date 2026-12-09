@@ -37,6 +37,8 @@ func TestFeedback_RedactsCredentialsAcrossLedgerStdoutAndSend(t *testing.T) {
 	jwt := "eyJhbGciOiJub25lIn0." + "eyJzdWIiOiJ0ZXN0In0." + "syntheticsig000"
 	secrets := []string{
 		"Basic dXNlcjpwYXNz",
+		"Basic azpr",
+		"Basic pk_test_****_bank_account",
 		"Bearer synthetic_bearer_000001",
 		"sk_test_synthetic_000001",
 		"sk_live_synthetic_000002",
@@ -84,6 +86,8 @@ func TestFeedback_RedactsCredentialsAcrossLedgerStdoutAndSend(t *testing.T) {
 	} {
 		for _, fragment := range []string{
 			"dXNlcjpwYXNz",
+			"azpr",
+			"_bank_account",
 			"synthetic_bearer_000001",
 			"sk_test_synthetic_000001",
 			"sk_live_synthetic_000002",
@@ -106,7 +110,7 @@ func TestFeedback_RedactsCredentialsAcrossLedgerStdoutAndSend(t *testing.T) {
 	if err := json.Unmarshal([]byte(receivedBody), &sentEntry); err != nil {
 		t.Fatalf("POST body is invalid JSON: %v\nbody: %s", err, receivedBody)
 	}
-	wantText := "hit auth error with [REDACTED], [REDACTED], [REDACTED], [REDACTED], [REDACTED], [REDACTED] while running charges list"
+	wantText := "hit auth error with " + strings.Repeat("[REDACTED], ", len(secrets)-1) + "[REDACTED] while running charges list"
 	if sentEntry.Text != wantText {
 		t.Fatalf("sent entry text = %q, want %q", sentEntry.Text, wantText)
 	}

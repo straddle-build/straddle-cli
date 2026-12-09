@@ -169,7 +169,7 @@ func TestTruncateBody_RedactsBeforeTruncation(t *testing.T) {
 func TestClient_APIErrorBodyRedactsBeforeTruncation(t *testing.T) {
 	c := New(&config.Config{BaseURL: "https://api.example.com"}, time.Second, 0)
 	c.NoCache = true
-	payload := strings.Repeat("a", 4080) + " pk1.synthetic123.tokenvalue" + " €" + strings.Repeat("b", 50)
+	payload := "Basic azpr " + strings.Repeat("a", 4069) + " pk1.synthetic123.tokenvalue" + " €" + strings.Repeat("b", 50)
 	c.HTTPClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{
 			StatusCode: http.StatusBadRequest,
@@ -184,6 +184,9 @@ func TestClient_APIErrorBodyRedactsBeforeTruncation(t *testing.T) {
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("error = %T, want *APIError", err)
+	}
+	if !strings.HasPrefix(apiErr.Body, "[REDACTED] ") {
+		t.Fatal("APIError.Body did not redact the Basic credential")
 	}
 	if strings.Contains(apiErr.Body, "pk1") || strings.Contains(apiErr.Body, "synthetic123") {
 		t.Fatalf("APIError.Body leaked paykey: %q", apiErr.Body)
