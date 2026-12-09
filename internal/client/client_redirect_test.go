@@ -333,8 +333,17 @@ func TestMultipartUploadCrossOriginRedirectStripsCredentials(t *testing.T) {
 		opened := trackOpenedFormFiles(t)
 		var mu sync.Mutex
 		var targetGot capturedUpload
+		credentials := map[string]string{"Cookie": "session=example", "X-API-Key": "example", "Proxy-Authorization": "Basic example", "X-Partner-Token": "example"}
 
 		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for key := range credentials {
+				if r.Header.Get(key) != "" {
+					t.Errorf("cross-origin target received %s", key)
+				}
+			}
+			if r.Header.Get(idempotencyKeyHeader) == "" {
+				t.Error("cross-origin replay missing idempotency key")
+			}
 			captured := readCapturedUpload(t, r)
 			mu.Lock()
 			targetGot = captured
@@ -347,6 +356,11 @@ func TestMultipartUploadCrossOriginRedirectStripsCredentials(t *testing.T) {
 
 		var sourceAuth string
 		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for key, value := range credentials {
+				if r.Header.Get(key) != value {
+					t.Errorf("source missing %s", key)
+				}
+			}
 			mu.Lock()
 			sourceAuth = r.Header.Get("Authorization")
 			mu.Unlock()
@@ -358,7 +372,7 @@ func TestMultipartUploadCrossOriginRedirectStripsCredentials(t *testing.T) {
 		c := newRedirectTestClient(t, source.URL, "Bearer top-secret-token")
 		form := newUploadForm(t)
 
-		data, status, err := c.DoWithValues(http.MethodPost, "/v1/charges/x/authorization", nil, form, nil)
+		data, status, err := c.DoWithValues(http.MethodPost, "/v1/charges/x/authorization", nil, form, credentials)
 		if err != nil {
 			t.Fatalf("cross-origin 307 upload: %v", err)
 		}
@@ -511,4 +525,74 @@ func TestRedirectHappyPathsUnchanged(t *testing.T) {
 			t.Fatalf("target saw (%q, %s), want (POST, {\"amount\":100})", gotMethod, gotBody)
 		}
 	})
+}
+
+func TestUploadRedirectRefusesDowngrade(t *testing.T) {
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var sources, targets atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { targets.Add(1) }))
+			defer target.Close()
+			source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sources.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				http.Redirect(w, r, target.URL, code)
+			}))
+			defer source.Close()
+			c := newRedirectTestClient(t, source.URL, "")
+			c.HTTPClient.Transport = source.Client().Transport
+			_, _, err := c.DoWithValues(http.MethodPost, "/upload", nil, newUploadForm(t), nil)
+			if err == nil || !strings.Contains(err.Error(), "HTTPS to HTTP") || sources.Load() != 1 || targets.Load() != 0 {
+				t.Fatalf("err=%v, TLS requests=%d, plaintext requests=%d; want refused downgrade, 1, 0", err, sources.Load(), targets.Load())
+			}
+		})
+	}
+}
+
+func TestUploadRedirectSizeChangeStopsRetry(t *testing.T) {
+	form := newUploadForm(t)
+	var sources, targets atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/target" {
+			targets.Add(1)
+			return
+		}
+		sources.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		if err := os.Truncate(form.Files[0].Path, 1); err != nil {
+			t.Error(err)
+		}
+		http.Redirect(w, r, "/target", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	c := newRedirectTestClient(t, server.URL, "")
+	_, _, err := c.DoWithValues(http.MethodPost, "/upload", nil, form, nil)
+	if err == nil || !strings.Contains(err.Error(), "size changed") || sources.Load() != 1 || targets.Load() != 0 {
+		t.Fatalf("err=%v, source=%d, target=%d; want size mismatch, 1, 0", err, sources.Load(), targets.Load())
+	}
+}
+
+func TestRedirectCredentialOrigin(t *testing.T) {
+	c := newRedirectTestClient(t, "", "Bearer example")
+	for _, tc := range []struct {
+		from, to string
+		allowed  bool
+	}{
+		{"https://api.straddle.com", "https://API.straddle.com:443", true},
+		{"http://api.straddle.com", "http://api.straddle.com:80", true},
+		{"http://api.straddle.com", "https://api.straddle.com", false},
+		{"https://[fe80::1%25eth0]", "https://[fe80:0::1%25eth0]:443", true},
+		{"https://[fe80::1%25eth0]", "https://[fe80::1%25ETH0]", false},
+		{"https://[::1]", "https://[::2]", false},
+	} {
+		from := httptest.NewRequest(http.MethodGet, tc.from, nil)
+		to := httptest.NewRequest(http.MethodGet, tc.to, nil)
+		to.Header.Set("Authorization", "Bearer example")
+		if err := c.HTTPClient.CheckRedirect(to, []*http.Request{from}); err != nil {
+			t.Fatal(err)
+		}
+		if got := to.Header.Get("Authorization") != ""; got != tc.allowed {
+			t.Errorf("%s -> %s: forwarded auth=%t, want %t", tc.from, tc.to, got, tc.allowed)
+		}
+	}
 }

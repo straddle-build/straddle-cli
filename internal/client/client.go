@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -135,12 +136,20 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 			}
 			return NonRetryable(fmt.Errorf("refused redirect that would rewrite %s to %s", prev.Method, req.Method))
 		}
-		// Strip Authorization whenever any hop leaves the initial origin or
-		// downgrades from https. net/http copies Authorization onto subdomains,
-		// alternate ports on the same hostname, and same-host https->http hops,
-		// so skipping re-derivation is not enough; delete the copied header.
+		if prev.URL.Scheme == "https" && req.URL.Scheme == "http" &&
+			(isMutatingVerb(prev.Method) || prev.Body != nil || prev.GetBody != nil || req.Body != nil || req.GetBody != nil) {
+			return NonRetryable(errors.New("refused HTTPS to HTTP redirect for a write or request with a body"))
+		}
+		// net/http copies custom headers even to unrelated hosts. Forward only
+		// the headers needed to negotiate and replay the request.
 		if !redirectAllowsAuth(via, req) {
-			req.Header.Del("Authorization")
+			for key := range req.Header {
+				switch key {
+				case "Accept", "Content-Type", "User-Agent", idempotencyKeyHeader:
+				default:
+					delete(req.Header, key)
+				}
+			}
 			return nil
 		}
 		if h, err := c.authHeader(); err == nil && h != "" {
@@ -151,19 +160,40 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 	return c
 }
 
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a.Scheme != b.Scheme || effectivePort(a) != effectivePort(b) {
+		return false
+	}
+	left, right := a.Hostname(), b.Hostname()
+	if left == right {
+		return true
+	}
+	if strings.Contains(left, ":") || strings.Contains(right, ":") {
+		// Compare the address numerically, but the interface zone verbatim.
+		x, err := netip.ParseAddr(left)
+		y, otherErr := netip.ParseAddr(right)
+		return err == nil && otherErr == nil && x == y
+	}
+	return strings.EqualFold(left, right)
+}
+
 func redirectAllowsAuth(via []*http.Request, target *http.Request) bool {
 	origin := via[0].URL
-	allowed := func(u *url.URL) bool {
-		if strings.EqualFold(origin.Scheme, "https") && !strings.EqualFold(u.Scheme, "https") {
-			return false
-		}
-		return strings.EqualFold(u.Host, origin.Host)
-	}
-	if !allowed(target.URL) {
+	if !sameOrigin(origin, target.URL) {
 		return false
 	}
 	for _, hop := range via[1:] {
-		if !allowed(hop.URL) {
+		if !sameOrigin(origin, hop.URL) {
 			return false
 		}
 	}
@@ -689,7 +719,7 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 				}
 				if length != expectedLength {
 					_ = r.Close()
-					return nil, fmt.Errorf("reopening upload: size changed from %d to %d bytes", expectedLength, length)
+					return nil, NonRetryable(fmt.Errorf("reopening upload: size changed from %d to %d bytes", expectedLength, length))
 				}
 				return r, nil
 			}
