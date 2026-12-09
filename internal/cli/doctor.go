@@ -608,14 +608,16 @@ func verifyDoctorAuth(flags *rootFlags, c *client.Client, rc runtimeContext) (do
 			return doctorAuthFailure(flags, origin, doctorCustomersPath, err)
 		}
 		embed := false
-		return doctorAuthVerification{
+		verification := doctorAuthVerification{
 			Status: doctorAuthValid,
 			Origin: origin,
 			Detail: "authenticated GET " + doctorCustomersPath + "; GET " + doctorAccountsPath + " answered HTTP 403, so the key belongs to a direct account",
-		}, doctorCapabilities{
+		}
+		capabilities := doctorCapabilities{
 			Embed:  &embed,
 			Detail: "charge and payout status is read from an embedded account's settings, which a direct account key cannot list",
 		}
+		return verification, capabilities
 	default:
 		return doctorAuthFailure(flags, origin, doctorAccountsPath, err)
 	}
@@ -655,8 +657,7 @@ func doctorAuthFailure(flags *rootFlags, origin, path string, err error) (doctor
 }
 
 // keyAuthenticatesAt reports whether origin accepts the configured key for
-// an uncached read-only GET /v1/accounts. A 403 still proves the key
-// authenticated.
+// an uncached read. Direct-account keys can read customers but not accounts.
 func keyAuthenticatesAt(flags *rootFlags, origin string) (bool, error) {
 	c, err := flags.newClient()
 	if err != nil {
@@ -664,17 +665,29 @@ func keyAuthenticatesAt(flags *rootFlags, origin string) (bool, error) {
 	}
 	c.NoCache = true
 	c.BaseURL = origin
-	_, err = c.Get(doctorAccountsPath, map[string]string{"page_size": "1"})
-	var apiErr *client.APIError
-	switch {
-	case err == nil:
-		return true, nil
-	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden:
-		return true, nil
-	case errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized:
-		return false, nil
-	default:
-		return false, errors.New(doctorRequestFailure(doctorAccountsPath, err))
+	firstPage := map[string]string{"page_size": "1"}
+	path := doctorAccountsPath
+	for {
+		_, err := c.Get(path, firstPage)
+		if err == nil {
+			return true, nil
+		}
+		var apiErr *client.APIError
+		if errors.As(err, &apiErr) {
+			switch apiErr.StatusCode {
+			case http.StatusUnauthorized:
+				return false, nil
+			case http.StatusForbidden:
+				if vendor := looksLikeDoctorInterstitial([]byte(apiErr.Body)); vendor != "" {
+					return false, fmt.Errorf("GET %s blocked by %s interstitial", path, vendor)
+				}
+				if path == doctorAccountsPath {
+					path = doctorCustomersPath
+					continue
+				}
+			}
+		}
+		return false, errors.New(doctorRequestFailure(path, err))
 	}
 }
 

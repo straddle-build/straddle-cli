@@ -707,9 +707,11 @@ func TestDoctorFailOnErrorTripsWhenEndpointDownWithWarmCache(t *testing.T) {
 // settingsStatus overrides them. It records each request with any
 // Straddle-Account-Id header it carried.
 type fakeStraddleAPI struct {
-	acceptedKey    string
-	accountsStatus int
-	settingsStatus int
+	acceptedKey      string
+	accountsStatus   int
+	customersStatus  int
+	interstitialPath string
+	settingsStatus   int
 
 	mu       sync.Mutex
 	requests []string
@@ -736,10 +738,15 @@ func (f *fakeStraddleAPI) start(t *testing.T) *httptest.Server {
 			_, _ = w.Write([]byte(`{}`))
 		case r.Header.Get("Authorization") != "Bearer "+f.acceptedKey:
 			writeError(http.StatusUnauthorized, "Unauthorized")
+		case r.URL.Path == f.interstitialPath:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<title>Just a moment...</title>"))
 		case r.URL.Path == "/v1/accounts" && f.accountsStatus != http.StatusOK:
 			writeError(f.accountsStatus, http.StatusText(f.accountsStatus))
 		case r.URL.Path == "/v1/accounts":
 			_, _ = w.Write([]byte(`{"response_type":"array","data":[{"id":"acct_first"},{"id":"acct_second"}]}`))
+		case r.URL.Path == "/v1/customers" && f.customersStatus != 0:
+			writeError(f.customersStatus, http.StatusText(f.customersStatus))
 		case r.URL.Path == "/v1/customers":
 			_, _ = w.Write([]byte(`{"response_type":"array","data":[]}`))
 		case strings.HasPrefix(r.URL.Path, "/v1/account_settings/") && f.settingsStatus == 0:
@@ -884,13 +891,40 @@ func TestDoctorVerifyAuth(t *testing.T) {
 			wantOther:    []string{"GET /v1/accounts"},
 		},
 		{
-			name:         "key issued for the other environment",
+			name:         "alternate accounts interstitial is inconclusive",
+			target:       &fakeStraddleAPI{acceptedKey: "another-key"},
+			other:        &fakeStraddleAPI{acceptedKey: key, interstitialPath: "/v1/accounts"},
+			wantStatus:   "invalid",
+			wantRequests: []string{"GET /", "GET /v1/accounts"},
+			wantOther:    []string{"GET /v1/accounts"},
+			wantHuman:    []string{"could not ask", "Cloudflare interstitial"},
+		},
+		{
+			name:         "alternate customers interstitial is inconclusive",
+			target:       &fakeStraddleAPI{acceptedKey: "another-key"},
+			other:        &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusForbidden, interstitialPath: "/v1/customers"},
+			wantStatus:   "invalid",
+			wantRequests: []string{"GET /", "GET /v1/accounts"},
+			wantOther:    []string{"GET /v1/accounts", "GET /v1/customers"},
+			wantHuman:    []string{"could not ask", "Cloudflare interstitial"},
+		},
+		{
+			name:         "both alternate reads forbidden is inconclusive",
+			target:       &fakeStraddleAPI{acceptedKey: "another-key"},
+			other:        &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusForbidden, customersStatus: http.StatusForbidden},
+			wantStatus:   "invalid",
+			wantRequests: []string{"GET /", "GET /v1/accounts"},
+			wantOther:    []string{"GET /v1/accounts", "GET /v1/customers"},
+			wantHuman:    []string{"could not ask", "GET /v1/customers returned HTTP 403"},
+		},
+		{
+			name:         "direct account key issued for the other environment",
 			target:       &fakeStraddleAPI{acceptedKey: "another-key", accountsStatus: http.StatusOK},
 			other:        &fakeStraddleAPI{acceptedKey: key, accountsStatus: http.StatusForbidden},
 			wantStatus:   "wrong_environment",
 			wantKeyOther: true,
 			wantRequests: []string{"GET /", "GET /v1/accounts"},
-			wantOther:    []string{"GET /v1/accounts"},
+			wantOther:    []string{"GET /v1/accounts", "GET /v1/customers"},
 			wantHuman:    []string{"FAIL Credentials: wrong environment: the key authenticates against "},
 		},
 		{
