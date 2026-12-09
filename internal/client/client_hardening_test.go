@@ -3,6 +3,7 @@
 package client
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -342,4 +343,173 @@ func TestClient_ReadCacheNoFileIsMiss(t *testing.T) {
 	if _, ok := client.readCache("/v1/charges/missing", nil, nil); ok {
 		t.Fatal("readCache hit a non-existent entry")
 	}
+}
+
+func TestClient_RetiresLegacyCacheAndVersionsDirectory(t *testing.T) {
+	t.Run("normal GET ignores and deletes legacy cache files without altering data.db", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		dbDir := filepath.Join(home, ".local", "share", "straddle")
+		if err := os.MkdirAll(dbDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll dbDir: %v", err)
+		}
+		dbPath := filepath.Join(dbDir, "data.db")
+		wantDB := []byte("SQLite format 3\x00sentinel-ledger-payload")
+		if err := os.WriteFile(dbPath, wantDB, 0o600); err != nil {
+			t.Fatalf("WriteFile data.db: %v", err)
+		}
+
+		var hits int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ch_1","source":"server"}`))
+		}))
+		defer server.Close()
+
+		cfg := &config.Config{BaseURL: server.URL}
+		c := New(cfg, time.Second, 0)
+
+		legacyRoot := filepath.Join(home, ".cache", "straddle", "http")
+		if err := os.MkdirAll(legacyRoot, 0o700); err != nil {
+			t.Fatalf("MkdirAll legacyRoot: %v", err)
+		}
+		matchingLegacy := filepath.Join(legacyRoot, c.cacheKey("/v1/charges/ch_1", nil, nil)+".json")
+		opaqueLegacy := filepath.Join(legacyRoot, "deadbeef01020304.json")
+		for _, path := range []string{matchingLegacy, opaqueLegacy} {
+			if err := os.WriteFile(path, []byte(`{"id":"ch_1","source":"legacy-1.1.1"}`), 0o600); err != nil {
+				t.Fatalf("seed legacy file %s: %v", path, err)
+			}
+		}
+
+		got, err := c.Get("/v1/charges/ch_1", nil)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if !strings.Contains(string(got), `"source":"server"`) || hits != 1 {
+			t.Fatalf("Get = %s (hits=%d), want fresh server response without legacy replay", got, hits)
+		}
+		for _, path := range []string{matchingLegacy, opaqueLegacy} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("legacy cache file %s still exists (stat err=%v)", path, err)
+			}
+		}
+		v2File := filepath.Join(legacyRoot, "v2", c.cacheKey("/v1/charges/ch_1", nil, nil)+".json")
+		if _, err := os.Stat(v2File); err != nil {
+			t.Fatalf("expected versioned cache file %s: %v", v2File, err)
+		}
+		replayed, err := c.Get("/v1/charges/ch_1", nil)
+		if err != nil {
+			t.Fatalf("second Get: %v", err)
+		}
+		if hits != 1 || string(replayed) != string(got) {
+			t.Fatalf("second Get did not replay versioned cache: hits=%d body=%s", hits, replayed)
+		}
+		gotDB, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatalf("ReadFile data.db: %v", err)
+		}
+		if !bytes.Equal(gotDB, wantDB) {
+			t.Fatalf("data.db changed: got %q, want %q", gotDB, wantDB)
+		}
+	})
+
+	t.Run("NoCache GET retires legacy cache files without writing v2 files", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		legacyRoot := filepath.Join(home, ".cache", "straddle", "http")
+		if err := os.MkdirAll(legacyRoot, 0o700); err != nil {
+			t.Fatalf("MkdirAll legacyRoot: %v", err)
+		}
+		opaqueLegacy := filepath.Join(legacyRoot, "deadbeef01020304.json")
+		if err := os.WriteFile(opaqueLegacy, []byte(`{"ssn":"123-45-6789"}`), 0o600); err != nil {
+			t.Fatalf("seed legacy file: %v", err)
+		}
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ssn":"123-45-6789"}`))
+		}))
+		defer server.Close()
+
+		c := New(&config.Config{BaseURL: server.URL}, time.Second, 0)
+		c.NoCache = true
+		if _, err := c.Get("/v1/representatives/rep_1/unmask", nil); err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if _, err := os.Stat(opaqueLegacy); !os.IsNotExist(err) {
+			t.Fatalf("legacy cache file still exists after NoCache GET (stat err=%v)", err)
+		}
+		entries, err := os.ReadDir(legacyRoot)
+		if err != nil {
+			t.Fatalf("ReadDir legacyRoot: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected empty http cache dir after NoCache GET, found %d entries", len(entries))
+		}
+	})
+
+	t.Run("DryRun does not delete legacy cache files", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		legacyRoot := filepath.Join(home, ".cache", "straddle", "http")
+		if err := os.MkdirAll(legacyRoot, 0o700); err != nil {
+			t.Fatalf("MkdirAll legacyRoot: %v", err)
+		}
+		opaqueLegacy := filepath.Join(legacyRoot, "deadbeef01020304.json")
+		if err := os.WriteFile(opaqueLegacy, []byte(`{"old":true}`), 0o600); err != nil {
+			t.Fatalf("seed legacy file: %v", err)
+		}
+
+		c := New(&config.Config{BaseURL: "https://api.example.com"}, time.Second, 0)
+		c.DryRun = true
+		if _, err := c.Get("/v1/charges/ch_1", nil); err != nil {
+			t.Fatalf("DryRun Get: %v", err)
+		}
+		if _, err := os.Stat(opaqueLegacy); err != nil {
+			t.Fatalf("DryRun removed legacy cache file: %v", err)
+		}
+	})
+
+	t.Run("fresh client preserves existing v2 entries while retiring legacy files", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		var hits int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"ch_1","source":"server"}`))
+		}))
+		defer server.Close()
+
+		first := New(&config.Config{BaseURL: server.URL}, time.Second, 0)
+		if _, err := first.Get("/v1/charges/ch_1", nil); err != nil {
+			t.Fatalf("first Get: %v", err)
+		}
+		if hits != 1 {
+			t.Fatalf("hits = %d, want 1", hits)
+		}
+
+		legacyRoot := filepath.Join(home, ".cache", "straddle", "http")
+		strayLegacy := filepath.Join(legacyRoot, "stray-1.1.1.json")
+		if err := os.WriteFile(strayLegacy, []byte(`{"stale":true}`), 0o600); err != nil {
+			t.Fatalf("seed stray legacy file: %v", err)
+		}
+
+		second := New(&config.Config{BaseURL: server.URL}, time.Second, 0)
+		got, err := second.Get("/v1/charges/ch_1", nil)
+		if err != nil {
+			t.Fatalf("second Get: %v", err)
+		}
+		if hits != 1 || !strings.Contains(string(got), `"source":"server"`) {
+			t.Fatalf("second Get did not preserve/replay v2 entry: hits=%d got=%s", hits, got)
+		}
+		if _, err := os.Stat(strayLegacy); !os.IsNotExist(err) {
+			t.Fatalf("stray legacy file still exists (stat err=%v)", err)
+		}
+	})
 }

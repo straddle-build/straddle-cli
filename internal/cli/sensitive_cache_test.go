@@ -3,6 +3,8 @@
 package cli
 
 import (
+	"bytes"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,18 +24,21 @@ func httpCacheFiles(t *testing.T) []string {
 		t.Fatalf("UserHomeDir: %v", err)
 	}
 	dir := filepath.Join(home, ".cache", "straddle", "http")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		t.Fatalf("ReadDir(%s): %v", dir, err)
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return nil
 	}
 	var files []string
-	for _, e := range entries {
-		if !e.IsDir() {
-			files = append(files, filepath.Join(dir, e.Name()))
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
+		if !d.IsDir() {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir(%s): %v", dir, err)
 	}
 	return files
 }
@@ -231,5 +236,88 @@ func TestAPIPassthroughGETIgnoresPreSeededCacheWhileTypedGETStillCaches(t *testi
 	}
 	if !strings.Contains(rawOut, "fresh") {
 		t.Fatalf("raw api get stdout = %s, want fresh response from server", rawOut)
+	}
+}
+
+func TestUpgradeRetiresLegacyHTTPCacheWithoutAlteringDataDB(t *testing.T) {
+	cases := []struct {
+		name       string
+		args       []string
+		wantCached bool
+	}{
+		{
+			name:       "typed non-sensitive read retires legacy files and caches in v2",
+			args:       []string{"--json", "--data-source", "live", "charges", "get", "ch_1"},
+			wantCached: true,
+		},
+		{
+			name:       "raw api get unmask retires legacy files and leaves zero cache files",
+			args:       []string{"--json", "api", "get", "/v1/charges/ch_1/unmask"},
+			wantCached: false,
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			isolateAPIConfig(t)
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+
+			dbDir := filepath.Join(home, ".local", "share", "straddle")
+			if err := os.MkdirAll(dbDir, 0o700); err != nil {
+				t.Fatalf("MkdirAll dbDir: %v", err)
+			}
+			dbPath := filepath.Join(dbDir, "data.db")
+			wantDB := []byte("SQLite format 3\x00sentinel-ledger-data")
+			if err := os.WriteFile(dbPath, wantDB, 0o600); err != nil {
+				t.Fatalf("WriteFile data.db: %v", err)
+			}
+
+			legacyDir := filepath.Join(home, ".cache", "straddle", "http")
+			if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+				t.Fatalf("MkdirAll legacyDir: %v", err)
+			}
+			legacyFile := filepath.Join(legacyDir, "0123456789abcdef.json")
+			if err := os.WriteFile(legacyFile, []byte(`{"ssn":"123-45-6789"}`), 0o600); err != nil {
+				t.Fatalf("seed legacy file: %v", err)
+			}
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"data":{"id":"ch_1","status":"fresh"},"meta":{},"response_type":"object"}`))
+			}))
+			defer server.Close()
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			stdout, _, err := runRootForAPITest(t, tc.args, "")
+			if err != nil {
+				t.Fatalf("command error: %v", err)
+			}
+			if !strings.Contains(stdout, "fresh") {
+				t.Fatalf("stdout = %s, want fresh response", stdout)
+			}
+
+			if _, err := os.Stat(legacyFile); !os.IsNotExist(err) {
+				t.Fatalf("legacy cache file %s still exists (stat err=%v)", legacyFile, err)
+			}
+
+			files := httpCacheFiles(t)
+			if tc.wantCached {
+				if len(files) != 1 || filepath.Base(filepath.Dir(files[0])) != "v2" {
+					t.Fatalf("cache files = %v, want 1 file under v2/", files)
+				}
+			} else if len(files) != 0 {
+				t.Fatalf("cache files = %v, want none", files)
+			}
+
+			gotDB, err := os.ReadFile(dbPath)
+			if err != nil {
+				t.Fatalf("ReadFile data.db: %v", err)
+			}
+			if !bytes.Equal(gotDB, wantDB) {
+				t.Fatalf("data.db modified: got %q, want %q", gotDB, wantDB)
+			}
+		})
 	}
 }
