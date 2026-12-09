@@ -156,6 +156,14 @@ func TestPrintAutoCardsAndTableEdgeCases(t *testing.T) {
 			wantExact: "C1 only_one\n\nC1 val1 — val2\n  c3:  val3\n",
 		},
 		{
+			name: "sparse table includes later columns",
+			fn: func(w *bytes.Buffer, items []map[string]any) error {
+				return printAutoTable(w, items)
+			},
+			items:   []map[string]any{{"id": "1"}, {"id": "2", "name": "Alice", "status": "paid"}},
+			wantHas: []string{"ID", "NAME", "STATUS", "Alice", "paid"},
+		},
+		{
 			name: "table empty row 0 followed by populated scalar row 1",
 			fn: func(w *bytes.Buffer, items []map[string]any) error {
 				return printAutoTable(w, items)
@@ -240,6 +248,23 @@ func TestSQLCommandNullColumnsTerminalAndJSON(t *testing.T) {
 		isTerminalOverride = origTerminal
 		humanFriendly = origHuman
 		noColor = origNoColor
+	})
+
+	t.Run("nine columns with only a zero amount in the first row", func(t *testing.T) {
+		root := RootCmd()
+		var stdout bytes.Buffer
+		root.SetOut(&stdout)
+		root.SetArgs([]string{"sql", `SELECT NULL AS id, NULL AS name, NULL AS status, 0 AS amount,
+			NULL AS currency, NULL AS c6, NULL AS c7, NULL AS c8, NULL AS c9
+			UNION ALL SELECT 'pay_123', 'Alice', 'paid', 2500, 'USD', NULL, NULL, NULL, NULL
+			ORDER BY id`, "--db", dbPath})
+		if err := root.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		const want = "AMOUNT 0\n\nID pay_123 — Alice\n  status:   paid\n  amount:   2500\n  currency:  USD\n"
+		if got := stdout.String(); got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
 	})
 
 	t.Run("nine all-NULL columns in terminal mode", func(t *testing.T) {
