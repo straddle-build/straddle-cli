@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -25,23 +26,35 @@ import (
 func TestWriteThroughCacheDetailEnvelopeDiagnostics(t *testing.T) {
 	const meta = `{"api_request_id":"a1b2c3d4-0000-4000-8000-000000000001","api_request_timestamp":"2026-09-26T12:00:00Z"}`
 	cases := []struct {
-		name        string
-		resource    string
-		wantRows    int
-		wantWarning bool
+		name         string
+		envelope     string
+		wantResource string
+		wantRows     int
+		wantWarning  bool
 	}{
-		{name: "valid detail stores inner resource silently", resource: `{"id":"0f5b2c4e-9a1d-4c3b-8e2f-1a2b3c4d5e6f","status":"created","amount":1250}`, wantRows: 1},
-		{name: "detail without resource ID stores nothing and warns", resource: `{"status":"created","amount":1250}`, wantWarning: true},
+		{
+			name:         "valid detail stores inner resource silently",
+			envelope:     `{"meta":` + meta + `,"response_type":"object","data":{"id":"0f5b2c4e-9a1d-4c3b-8e2f-1a2b3c4d5e6f","status":"created","amount":1250}}`,
+			wantResource: `{"id":"0f5b2c4e-9a1d-4c3b-8e2f-1a2b3c4d5e6f","status":"created","amount":1250}`,
+			wantRows:     1,
+		},
+		{
+			name:     "detail without resource ID stores nothing silently",
+			envelope: `{"meta":` + meta + `,"response_type":"object","data":{"status":"created","amount":1250}}`,
+		},
+		{
+			name:        "list envelope without resource IDs stores nothing and warns",
+			envelope:    `{"meta":` + meta + `,"response_type":"array","data":[{"status":"created","amount":1250}]}`,
+			wantWarning: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("HOME", home)
-			envelope := `{"meta":` + meta + `,"response_type":"object","data":` + tc.resource + `}`
 			stderr := captureStderr(t, func() {
-				writeThroughCache(context.Background(), "charges", json.RawMessage(envelope))
+				writeThroughCache(context.Background(), "charges", json.RawMessage(tc.envelope))
 			})
-
 			db, err := store.OpenWithContext(context.Background(), filepath.Join(home, ".local", "share", "straddle", "data.db"), testStoreScope(t))
 			if err != nil {
 				t.Fatal(err)
@@ -63,11 +76,11 @@ func TestWriteThroughCacheDetailEnvelopeDiagnostics(t *testing.T) {
 				if err := json.Unmarshal(got, &gotResource); err != nil {
 					t.Fatal(err)
 				}
-				if err := json.Unmarshal([]byte(tc.resource), &wantResource); err != nil {
+				if err := json.Unmarshal([]byte(tc.wantResource), &wantResource); err != nil {
 					t.Fatal(err)
 				}
 				if !reflect.DeepEqual(gotResource, wantResource) {
-					t.Fatalf("stored charge = %s, want inner resource %s", got, tc.resource)
+					t.Fatalf("stored charge = %s, want inner resource %s", got, tc.wantResource)
 				}
 			}
 			warned := strings.Contains(stderr, "warning") && strings.Contains(stderr, "charges")
@@ -369,4 +382,304 @@ func TestResolveReadRequestReturnsTimeoutErrorWhenNoLocalData(t *testing.T) {
 	if !strings.Contains(err.Error(), "context deadline exceeded") {
 		t.Fatalf("error missing original timeout cause: %v", err)
 	}
+}
+
+// No t.Parallel(): runRootForAPITest drives the process-global RootCmd and
+// captureStderr swaps os.Stderr.
+func TestDetailReadWithoutTopLevelIDProducesNoStderrWarning(t *testing.T) {
+	const meta = `{"api_request_id":"a1b2c3d4-0000-4000-8000-000000000001","api_request_timestamp":"2026-10-08T12:00:00Z"}`
+	cases := []struct {
+		name           string
+		args           []string
+		wantPath       string
+		body           string
+		wantStdout     string
+		wantStoredType string
+		wantStoredID   string
+	}{
+		{
+			name:     "customers review get-customer",
+			args:     []string{"customers", "review", "get-customer", "cust_kyb_123", "--agent"},
+			wantPath: "/v1/customers/cust_kyb_123/review",
+			body:     `{"meta":` + meta + `,"response_type":"object","data":{"customer_details":{"id":"cust_kyb_123","name":"Northwind LLC","status":"review","type":"business"},"identity_details":{"decision":"review","review_id":"rev_456"}}}`,
+			wantStdout: `{
+  "meta": {
+    "source": "live"
+  },
+  "results": {
+    "data": {
+      "customer_details": {
+        "id": "cust_kyb_123",
+        "name": "Northwind LLC",
+        "status": "review",
+        "type": "business"
+      },
+      "identity_details": {
+        "decision": "review",
+        "review_id": "rev_456"
+      }
+    },
+    "meta": {
+      "api_request_id": "a1b2c3d4-0000-4000-8000-000000000001",
+      "api_request_timestamp": "2026-10-08T12:00:00Z"
+    },
+    "response_type": "object"
+  }
+}
+`,
+		},
+		{
+			name:     "paykeys review get",
+			args:     []string{"paykeys", "review", "get", "pk_rev_123", "--agent"},
+			wantPath: "/v1/paykeys/pk_rev_123/review",
+			body:     `{"meta":` + meta + `,"response_type":"object","data":{"paykey_details":{"id":"pk_rev_123","status":"review"},"verification_details":{"id":"ver_789","decision":"review"}}}`,
+			wantStdout: `{
+  "meta": {
+    "source": "live"
+  },
+  "results": {
+    "data": {
+      "paykey_details": {
+        "id": "pk_rev_123",
+        "status": "review"
+      },
+      "verification_details": {
+        "decision": "review",
+        "id": "ver_789"
+      }
+    },
+    "meta": {
+      "api_request_id": "a1b2c3d4-0000-4000-8000-000000000001",
+      "api_request_timestamp": "2026-10-08T12:00:00Z"
+    },
+    "response_type": "object"
+  }
+}
+`,
+		},
+		{
+			name:     "account-settings get",
+			args:     []string{"account-settings", "acct_123", "--agent"},
+			wantPath: "/v1/account_settings/acct_123",
+			body:     `{"meta":` + meta + `,"response_type":"object","data":{"charges":{"max_amount":50000},"configuration":{"allow_data_unmask":false}}}`,
+			wantStdout: `{
+  "meta": {
+    "source": "live"
+  },
+  "results": {
+    "data": {
+      "charges": {
+        "max_amount": 50000
+      },
+      "configuration": {
+        "allow_data_unmask": false
+      }
+    },
+    "meta": {
+      "api_request_id": "a1b2c3d4-0000-4000-8000-000000000001",
+      "api_request_timestamp": "2026-10-08T12:00:00Z"
+    },
+    "response_type": "object"
+  }
+}
+`,
+		},
+		{
+			name:     "charges get control caches inner resource",
+			args:     []string{"charges", "get", "ch_ctrl_123", "--agent"},
+			wantPath: "/v1/charges/ch_ctrl_123",
+			body:     `{"meta":` + meta + `,"response_type":"object","data":{"id":"ch_ctrl_123","status":"created","amount":1250}}`,
+			wantStdout: `{
+  "meta": {
+    "source": "live"
+  },
+  "results": {
+    "data": {
+      "amount": 1250,
+      "id": "ch_ctrl_123",
+      "status": "created"
+    },
+    "meta": {
+      "api_request_id": "a1b2c3d4-0000-4000-8000-000000000001",
+      "api_request_timestamp": "2026-10-08T12:00:00Z"
+    },
+    "response_type": "object"
+  }
+}
+`,
+			wantStoredType: "charges",
+			wantStoredID:   "ch_ctrl_123",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			isolateAPIConfig(t)
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("method = %s, want GET", r.Method)
+				}
+				if r.URL.Path != tc.wantPath {
+					t.Errorf("path = %s, want %s", r.URL.Path, tc.wantPath)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			var stdout, cmdStderr string
+			var runErr error
+			procStderr := captureStderr(t, func() {
+				stdout, cmdStderr, runErr = runRootForAPITest(t, tc.args, "")
+			})
+			if runErr != nil {
+				t.Fatalf("%v returned error: %v (cmdStderr=%q procStderr=%q)", tc.args, runErr, cmdStderr, procStderr)
+			}
+			if cmdStderr != "" {
+				t.Fatalf("cobra stderr = %q, want empty", cmdStderr)
+			}
+			if procStderr != "" {
+				t.Fatalf("process stderr = %q, want empty", procStderr)
+			}
+			if !json.Valid([]byte(stdout)) {
+				t.Fatalf("stdout is not valid JSON: %q", stdout)
+			}
+			if stdout != tc.wantStdout {
+				t.Fatalf("stdout mismatch:\ngot:\n%s\nwant:\n%s", stdout, tc.wantStdout)
+			}
+
+			if tc.wantStoredType != "" {
+				db, err := store.OpenWithContext(context.Background(), filepath.Join(home, ".local", "share", "straddle", "data.db"), store.Scope{Environment: server.URL})
+				if err != nil {
+					t.Fatalf("open store: %v", err)
+				}
+				defer db.Close()
+				if _, err := db.Get(tc.wantStoredType, tc.wantStoredID); err != nil {
+					t.Fatalf("expected %s/%s to be cached in local store: %v", tc.wantStoredType, tc.wantStoredID, err)
+				}
+			}
+		})
+	}
+}
+
+// No t.Parallel(): runRootForAPITest drives RootCmd and captureStderr swaps os.Stderr.
+func TestDryRunReadSkipsWriteThroughAndEmitsNoWarning(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "detail dry-run",
+			args: []string{"linked-bank-accounts", "get", "lba_123", "--dry-run", "--agent"},
+		},
+		{
+			name: "review detail dry-run",
+			args: []string{"customers", "review", "get-customer", "cust_123", "--dry-run", "--agent"},
+		},
+		{
+			name: "list dry-run",
+			args: []string{"payments", "--dry-run", "--agent"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			isolateAPIConfig(t)
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("dry-run unexpectedly sent HTTP %s %s", r.Method, r.URL.Path)
+				http.Error(w, "unexpected live call", http.StatusInternalServerError)
+			}))
+			defer server.Close()
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			var stdout, cmdStderr string
+			var runErr error
+			procStderr := captureStderr(t, func() {
+				stdout, cmdStderr, runErr = runRootForAPITest(t, tc.args, "")
+			})
+			if runErr != nil {
+				t.Fatalf("%v returned error: %v (cmdStderr=%q procStderr=%q)", tc.args, runErr, cmdStderr, procStderr)
+			}
+			if cmdStderr != "" {
+				t.Fatalf("cobra stderr = %q, want empty", cmdStderr)
+			}
+			if strings.Contains(procStderr, "warning:") || strings.Contains(procStderr, "items skipped") {
+				t.Fatalf("dry-run emitted unexpected warning on process stderr = %q", procStderr)
+			}
+			if !json.Valid([]byte(stdout)) || !strings.Contains(stdout, `"dry_run": true`) {
+				t.Fatalf("stdout = %q, want valid JSON with dry_run: true", stdout)
+			}
+			dbPath := filepath.Join(home, ".local", "share", "straddle", "data.db")
+			if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+				t.Fatalf("dry-run unexpectedly created local store at %s (stat err=%v)", dbPath, err)
+			}
+		})
+	}
+}
+
+// No t.Parallel(): runRootForAPITest drives RootCmd and captureStderr swaps os.Stderr.
+func TestSyncListWithoutExtractableIDPrintsStoreWarning(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	isolateAPIConfig(t)
+	t.Setenv("STRADDLE_API_KEY", "test_key")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"meta":{"pagination":{"total":2}},"response_type":"array","data":[{"status":"review"},{"status":"pending"}]}`))
+	}))
+	defer server.Close()
+	t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+	var cmdStderr string
+	var runErr error
+	procStderr := captureStderr(t, func() {
+		_, cmdStderr, runErr = runRootForAPITest(t, []string{"sync", "--resources", "customers", "--agent"}, "")
+	})
+	if runErr != nil {
+		t.Fatalf("sync returned error: %v (cmdStderr=%q procStderr=%q)", runErr, cmdStderr, procStderr)
+	}
+	want := "warning: 2/2 customers items skipped (no extractable ID field found)"
+	if !strings.Contains(procStderr, want) {
+		t.Fatalf("sync process stderr = %q, want substring %q", procStderr, want)
+	}
+}
+
+// No t.Parallel(): captureStderr swaps os.Stderr.
+func TestWriteThroughCacheBareObjectAndDirectArrayDiagnostics(t *testing.T) {
+	t.Run("bare object without ID skips silently without creating store", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		stderr := captureStderr(t, func() {
+			writeThroughCache(context.Background(), "review", json.RawMessage(`{"status":"pending"}`))
+		})
+		if stderr != "" {
+			t.Fatalf("stderr = %q, want empty", stderr)
+		}
+		dbPath := filepath.Join(home, ".local", "share", "straddle", "data.db")
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("ID-less bare object unexpectedly created local store at %s", dbPath)
+		}
+	})
+
+	t.Run("direct array without IDs still warns", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		stderr := captureStderr(t, func() {
+			writeThroughCache(context.Background(), "customers", json.RawMessage(`[{"status":"pending"}]`))
+		})
+		want := "warning: 1/1 customers items skipped (no extractable ID field found)"
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr = %q, want substring %q", stderr, want)
+		}
+	})
 }

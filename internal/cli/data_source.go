@@ -118,7 +118,9 @@ func resolveReadRequest(ctx context.Context, flags *rootFlags, resourceType stri
 	default:
 		data, err := liveRead()
 		if err == nil {
-			writeThroughCache(ctx, resourceType, data)
+			if !dryRunOK(flags) {
+				writeThroughCache(ctx, resourceType, data)
+			}
 			return data, attachFreshness(DataProvenance{Source: "live"}, flags), nil
 		}
 		if !isNetworkError(err) {
@@ -153,7 +155,9 @@ func resolvePaginatedReadRequest(ctx context.Context, flags *rootFlags, resource
 	default:
 		data, err := liveRead()
 		if err == nil {
-			writeThroughCache(ctx, resourceType, data)
+			if !dryRunOK(flags) {
+				writeThroughCache(ctx, resourceType, data)
+			}
 			return data, attachFreshness(DataProvenance{Source: "live"}, flags), nil
 		}
 		if !isNetworkError(err) {
@@ -247,6 +251,65 @@ func isSensitiveResourceType(resourceType string) bool {
 	return sensitiveResourceTypes[resourceType]
 }
 
+// writeThroughItems extracts the records to cache from a live API response.
+// List arrays are returned intact so UpsertBatch warns when list items lack
+// extractable IDs. Single-object detail responses without an extractable ID
+// (such as customer/paykey reviews and account settings) return nil so
+// successful detail reads neither open the store nor print a batch warning.
+func writeThroughItems(resourceType string, data json.RawMessage) []json.RawMessage {
+	var items []json.RawMessage
+	if json.Unmarshal(data, &items) == nil && len(items) > 0 {
+		return items
+	}
+
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(data, &envelope) != nil || len(envelope) == 0 {
+		return nil
+	}
+
+	// json.Unmarshal("null", &arr) succeeds with arr=nil, so require arr != nil
+	// to treat only actual JSON arrays as list wrappers.
+	hasListWrapperArray := false
+	for _, key := range []string{"results", "data", "items"} {
+		raw, ok := envelope[key]
+		if !ok {
+			continue
+		}
+		var arr []json.RawMessage
+		if json.Unmarshal(raw, &arr) == nil && arr != nil {
+			if len(arr) > 0 {
+				return arr
+			}
+			hasListWrapperArray = true
+		}
+	}
+
+	if isObjectResponseEnvelope(envelope) {
+		if store.HasExtractableID(resourceType, envelope["data"]) {
+			return []json.RawMessage{envelope["data"]}
+		}
+		return nil
+	}
+
+	if hasListWrapperArray {
+		looksLikeListEnvelope := true
+		for k := range envelope {
+			if !listEnvelopeMetadataKeys[k] {
+				looksLikeListEnvelope = false
+				break
+			}
+		}
+		if looksLikeListEnvelope {
+			return nil
+		}
+	}
+
+	if store.HasExtractableID(resourceType, data) {
+		return []json.RawMessage{data}
+	}
+	return nil
+}
+
 // writeThroughCache upserts nonsensitive live API results into the local SQLite
 // store so full-text search includes resources returned by API reads, not just
 // explicit syncs. Unmasked and revealed responses are excluded because they contain
@@ -257,86 +320,18 @@ func writeThroughCache(ctx context.Context, resourceType string, data json.RawMe
 		return
 	}
 
+	items := writeThroughItems(resourceType, data)
+	if len(items) == 0 {
+		return
+	}
+
 	db, err := openScopedStore(ctx, defaultDBPath("straddle"))
 	if err != nil {
 		return
 	}
 	defer db.Close()
 
-	// Collect items to upsert from various response shapes
-	var items []json.RawMessage
-
-	// Try direct array first
-	if json.Unmarshal(data, &items) != nil || len(items) == 0 {
-		items = nil
-		// Try object — check for common envelope patterns (results, data, items)
-		var envelope map[string]json.RawMessage
-		if json.Unmarshal(data, &envelope) == nil {
-			for _, key := range []string{"results", "data", "items"} {
-				if raw, ok := envelope[key]; ok {
-					var arr []json.RawMessage
-					if json.Unmarshal(raw, &arr) == nil && len(arr) > 0 {
-						items = arr
-						break
-					}
-				}
-			}
-			// Single object detail response: let UpsertBatch's existing
-			// resourceIDFieldOverrides mechanism resolve the primary key.
-			// Guarding on envelope["id"] dropped any API whose PK is named
-			// CertNo / sku / invoiceId / etc. on the floor (#1439).
-			//
-			// Treat the envelope as a list-shaped response only when EVERY
-			// top-level key is either a list-wrapper (results/data/items)
-			// holding a real array, or a known pagination-metadata key.
-			// A detail object that happens to carry an empty wrapper-named
-			// field alongside real data (e.g. {"id":"order","items":[],
-			// "status":"pending"}) must still cache as a single row.
-			if items == nil && len(envelope) > 0 {
-				// Detail responses use the same meta/data envelope as lists, but
-				// carry one object under data. Persist the resource object so its
-				// identifier can be indexed for offline lookup.
-				if isObjectResponseEnvelope(envelope) {
-					_, _, _ = db.UpsertBatch(resourceType, []json.RawMessage{envelope["data"]})
-					return
-				}
-				looksLikeListEnvelope := false
-				hasListWrapperArray := false
-				for _, key := range []string{"results", "data", "items"} {
-					raw, ok := envelope[key]
-					if !ok {
-						continue
-					}
-					// json.Unmarshal("null", &arr) succeeds with arr=nil,
-					// so require arr != nil to keep true empty arrays in
-					// the skip branch while letting scalar/null values fall
-					// through as regular field-name collisions.
-					var arr []json.RawMessage
-					if json.Unmarshal(raw, &arr) == nil && arr != nil {
-						hasListWrapperArray = true
-						break
-					}
-				}
-				if hasListWrapperArray {
-					looksLikeListEnvelope = true
-					for k := range envelope {
-						if !listEnvelopeMetadataKeys[k] {
-							looksLikeListEnvelope = false
-							break
-						}
-					}
-				}
-				if !looksLikeListEnvelope {
-					_, _, _ = db.UpsertBatch(resourceType, []json.RawMessage{data})
-					return
-				}
-			}
-		}
-	}
-
-	if len(items) > 0 {
-		_, _, _ = db.UpsertBatch(resourceType, items)
-	}
+	_, _, _ = db.UpsertBatch(resourceType, items)
 }
 
 // resolveLocal reads data from the local SQLite store.
