@@ -3,8 +3,11 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -3285,5 +3288,131 @@ func TestUpsertBatch_TypedFailureDoesNotStrandRepresentativesUnmaskGeneric(t *te
 	}
 	if typed != 0 {
 		t.Fatalf("representatives_unmask count = %d, want 0 (typed insert violated NOT NULL on %q)", typed, "representatives_id")
+	}
+}
+
+func captureStoreStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stderr = w
+	defer func() { os.Stderr = orig }()
+	out := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		out <- buf.String()
+	}()
+	fn()
+	_ = w.Close()
+	return <-out
+}
+
+func TestHasExtractableID(t *testing.T) {
+	prev, hadPrev := resourceIDFieldOverrides["overrideCheck"]
+	resourceIDFieldOverrides["overrideCheck"] = "ticker"
+	t.Cleanup(func() {
+		if hadPrev {
+			resourceIDFieldOverrides["overrideCheck"] = prev
+		} else {
+			delete(resourceIDFieldOverrides, "overrideCheck")
+		}
+	})
+
+	cases := []struct {
+		name         string
+		resourceType string
+		item         string
+		want         bool
+	}{
+		{name: "top-level id", resourceType: "charges", item: `{"id":"ch_1","amount":100}`, want: true},
+		{name: "generic fallback code", resourceType: "custom", item: `{"code":"ABC"}`, want: true},
+		{name: "per-resource override", resourceType: "overrideCheck", item: `{"ticker":"STRD"}`, want: true},
+		{name: "empty id string", resourceType: "charges", item: `{"id":""}`, want: false},
+		{name: "null id value", resourceType: "charges", item: `{"id":null}`, want: false},
+		{name: "customer review nested IDs only", resourceType: "review", item: `{"customer_details":{"id":"cust_1"},"identity_details":{"review_id":"rev_1"}}`, want: false},
+		{name: "paykey review nested IDs only", resourceType: "review", item: `{"paykey_details":{"id":"pk_1"},"verification_details":{"id":"ver_1"}}`, want: false},
+		{name: "account settings no ID", resourceType: "account-settings", item: `{"charges":{"max_amount":5000}}`, want: false},
+		{name: "json null", resourceType: "charges", item: `null`, want: false},
+		{name: "json array", resourceType: "charges", item: `["a","b"]`, want: false},
+		{name: "json scalar", resourceType: "charges", item: `"scalar"`, want: false},
+		{name: "malformed json", resourceType: "charges", item: `{bad`, want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasExtractableID(tc.resourceType, json.RawMessage(tc.item)); got != tc.want {
+				t.Fatalf("HasExtractableID(%q, %s) = %t, want %t", tc.resourceType, tc.item, got, tc.want)
+			}
+		})
+	}
+}
+
+// No t.Parallel(): captureStoreStderr swaps os.Stderr.
+func TestUpsertBatch_WarnsOnStderrForIDLessBatches(t *testing.T) {
+	cases := []struct {
+		name        string
+		items       []json.RawMessage
+		wantStored  int
+		wantExtract int
+		wantWarning string
+	}{
+		{
+			name:        "single ID-less object still warns",
+			items:       []json.RawMessage{json.RawMessage(`{"status":"pending"}`)},
+			wantStored:  0,
+			wantExtract: 1,
+			wantWarning: "warning: 1/1 customers items skipped (no extractable ID field found)",
+		},
+		{
+			name:        "scalar list items still warn",
+			items:       []json.RawMessage{json.RawMessage(`"scalar-1"`), json.RawMessage(`"scalar-2"`)},
+			wantStored:  0,
+			wantExtract: 0,
+			wantWarning: "warning: 2/2 customers items skipped (no extractable ID field found)",
+		},
+		{
+			name:        "valid objects emit no warning",
+			items:       []json.RawMessage{json.RawMessage(`{"id":"cust_1"}`)},
+			wantStored:  1,
+			wantExtract: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(filepath.Join(t.TempDir(), "data.db"), testScope)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer s.Close()
+
+			var stored, extractFailures int
+			var upsertErr error
+			stderr := captureStoreStderr(t, func() {
+				stored, extractFailures, upsertErr = s.UpsertBatch("customers", tc.items)
+			})
+			if upsertErr != nil {
+				t.Fatalf("UpsertBatch: %v", upsertErr)
+			}
+			if stored != tc.wantStored {
+				t.Fatalf("stored = %d, want %d", stored, tc.wantStored)
+			}
+			if extractFailures != tc.wantExtract {
+				t.Fatalf("extractFailures = %d, want %d", extractFailures, tc.wantExtract)
+			}
+			if tc.wantWarning == "" {
+				if stderr != "" {
+					t.Fatalf("stderr = %q, want empty", stderr)
+				}
+				return
+			}
+			if !strings.Contains(stderr, tc.wantWarning) {
+				t.Fatalf("stderr = %q, want substring %q", stderr, tc.wantWarning)
+			}
+		})
 	}
 }

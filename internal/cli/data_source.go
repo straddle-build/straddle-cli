@@ -267,12 +267,20 @@ func writeThroughItems(resourceType string, data json.RawMessage) []json.RawMess
 		return nil
 	}
 
+	// json.Unmarshal("null", &arr) succeeds with arr=nil, so require arr != nil
+	// to treat only actual JSON arrays as list wrappers.
+	hasListWrapperArray := false
 	for _, key := range []string{"results", "data", "items"} {
-		if raw, ok := envelope[key]; ok {
-			var arr []json.RawMessage
-			if json.Unmarshal(raw, &arr) == nil && len(arr) > 0 {
+		raw, ok := envelope[key]
+		if !ok {
+			continue
+		}
+		var arr []json.RawMessage
+		if json.Unmarshal(raw, &arr) == nil && arr != nil {
+			if len(arr) > 0 {
 				return arr
 			}
+			hasListWrapperArray = true
 		}
 	}
 
@@ -283,22 +291,6 @@ func writeThroughItems(resourceType string, data json.RawMessage) []json.RawMess
 		return nil
 	}
 
-	hasListWrapperArray := false
-	for _, key := range []string{"results", "data", "items"} {
-		raw, ok := envelope[key]
-		if !ok {
-			continue
-		}
-		// json.Unmarshal("null", &arr) succeeds with arr=nil,
-		// so require arr != nil to keep true empty arrays in
-		// the skip branch while letting scalar/null values fall
-		// through as regular field-name collisions.
-		var arr []json.RawMessage
-		if json.Unmarshal(raw, &arr) == nil && arr != nil {
-			hasListWrapperArray = true
-			break
-		}
-	}
 	if hasListWrapperArray {
 		looksLikeListEnvelope := true
 		for k := range envelope {

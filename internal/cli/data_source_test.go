@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -564,4 +565,121 @@ func TestDetailReadWithoutTopLevelIDProducesNoStderrWarning(t *testing.T) {
 			}
 		})
 	}
+}
+
+// No t.Parallel(): runRootForAPITest drives RootCmd and captureStderr swaps os.Stderr.
+func TestDryRunReadSkipsWriteThroughAndEmitsNoWarning(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "detail dry-run",
+			args: []string{"linked-bank-accounts", "get", "lba_123", "--dry-run", "--agent"},
+		},
+		{
+			name: "review detail dry-run",
+			args: []string{"customers", "review", "get-customer", "cust_123", "--dry-run", "--agent"},
+		},
+		{
+			name: "list dry-run",
+			args: []string{"payments", "--dry-run", "--agent"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			isolateAPIConfig(t)
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("dry-run unexpectedly sent HTTP %s %s", r.Method, r.URL.Path)
+				http.Error(w, "unexpected live call", http.StatusInternalServerError)
+			}))
+			defer server.Close()
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			var stdout, cmdStderr string
+			var runErr error
+			procStderr := captureStderr(t, func() {
+				stdout, cmdStderr, runErr = runRootForAPITest(t, tc.args, "")
+			})
+			if runErr != nil {
+				t.Fatalf("%v returned error: %v (cmdStderr=%q procStderr=%q)", tc.args, runErr, cmdStderr, procStderr)
+			}
+			if cmdStderr != "" {
+				t.Fatalf("cobra stderr = %q, want empty", cmdStderr)
+			}
+			if strings.Contains(procStderr, "warning:") || strings.Contains(procStderr, "items skipped") {
+				t.Fatalf("dry-run emitted unexpected warning on process stderr = %q", procStderr)
+			}
+			if !json.Valid([]byte(stdout)) || !strings.Contains(stdout, `"dry_run": true`) {
+				t.Fatalf("stdout = %q, want valid JSON with dry_run: true", stdout)
+			}
+			dbPath := filepath.Join(home, ".local", "share", "straddle", "data.db")
+			if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+				t.Fatalf("dry-run unexpectedly created local store at %s (stat err=%v)", dbPath, err)
+			}
+		})
+	}
+}
+
+// No t.Parallel(): runRootForAPITest drives RootCmd and captureStderr swaps os.Stderr.
+func TestSyncListWithoutExtractableIDPrintsStoreWarning(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	isolateAPIConfig(t)
+	t.Setenv("STRADDLE_API_KEY", "test_key")
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"meta":{"pagination":{"total":2}},"response_type":"array","data":[{"status":"review"},{"status":"pending"}]}`))
+	}))
+	defer server.Close()
+	t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+	var cmdStderr string
+	var runErr error
+	procStderr := captureStderr(t, func() {
+		_, cmdStderr, runErr = runRootForAPITest(t, []string{"sync", "--resources", "customers", "--agent"}, "")
+	})
+	if runErr != nil {
+		t.Fatalf("sync returned error: %v (cmdStderr=%q procStderr=%q)", runErr, cmdStderr, procStderr)
+	}
+	want := "warning: 2/2 customers items skipped (no extractable ID field found)"
+	if !strings.Contains(procStderr, want) {
+		t.Fatalf("sync process stderr = %q, want substring %q", procStderr, want)
+	}
+}
+
+// No t.Parallel(): captureStderr swaps os.Stderr.
+func TestWriteThroughCacheBareObjectAndDirectArrayDiagnostics(t *testing.T) {
+	t.Run("bare object without ID skips silently without creating store", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		stderr := captureStderr(t, func() {
+			writeThroughCache(context.Background(), "review", json.RawMessage(`{"status":"pending"}`))
+		})
+		if stderr != "" {
+			t.Fatalf("stderr = %q, want empty", stderr)
+		}
+		dbPath := filepath.Join(home, ".local", "share", "straddle", "data.db")
+		if _, err := os.Stat(dbPath); !os.IsNotExist(err) {
+			t.Fatalf("ID-less bare object unexpectedly created local store at %s", dbPath)
+		}
+	})
+
+	t.Run("direct array without IDs still warns", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		stderr := captureStderr(t, func() {
+			writeThroughCache(context.Background(), "customers", json.RawMessage(`[{"status":"pending"}]`))
+		})
+		want := "warning: 1/1 customers items skipped (no extractable ID field found)"
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr = %q, want substring %q", stderr, want)
+		}
+	})
 }
