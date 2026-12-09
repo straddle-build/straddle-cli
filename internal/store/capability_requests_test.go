@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"testing"
@@ -27,74 +28,344 @@ func decodeRowIDsAndStatuses(t *testing.T, rows []json.RawMessage) map[string]st
 	return got
 }
 
-func TestListAccountCapabilityRequestsIncludesDispatchedPaymentCapabilitiesAndExcludesPayments(t *testing.T) {
+func decodeResourceIDs(t *testing.T, rows []json.RawMessage) map[string]bool {
+	t.Helper()
+	ids := make(map[string]bool, len(rows))
+	for _, raw := range rows {
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			continue
+		}
+		if id, ok := obj["id"].(string); ok && id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
+func scanTableIDs(t *testing.T, s *Store, table string) map[string]bool {
+	t.Helper()
+	ids := map[string]bool{}
+	if err := s.ScanTable(context.Background(), table, func(id string, _ []byte) {
+		ids[id] = true
+	}); err != nil {
+		t.Fatalf("ScanTable(%q): %v", table, err)
+	}
+	return ids
+}
+
+func TestMigrateMisroutedCapabilityRequestsOnOpen(t *testing.T) {
 	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "data.db")
-	s, err := Open(dbPath, testScope)
+	scopeA := testScope
+	scopeB := Scope{Environment: "https://sandbox.straddle.com", Account: "acct-scope-b"}
+
+	sA, err := Open(dbPath, scopeA)
 	if err != nil {
-		t.Fatalf("open: %v", err)
+		t.Fatalf("open scopeA: %v", err)
 	}
-	defer s.Close()
+	sB, err := Open(dbPath, scopeB)
+	if err != nil {
+		_ = sA.Close()
+		t.Fatalf("open scopeB: %v", err)
+	}
+	setUpdatedAt := func(s *Store, resourceType, id string, ts time.Time) {
+		t.Helper()
+		res, err := s.db.Exec(
+			`UPDATE resources SET updated_at = ? WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?`,
+			ts, s.scope.Environment, s.scope.Account, resourceType, id,
+		)
+		if err != nil {
+			t.Fatalf("update updated_at %s/%s: %v", resourceType, id, err)
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			t.Fatalf("update updated_at %s/%s affected %d rows, want 1", resourceType, id, n)
+		}
+	}
 
-	const acctA = "acct-a"
+	t1 := time.Date(2026, 11, 1, 1, 55, 0, 0, time.FixedZone("EDT", -4*60*60))
+	t2 := time.Date(2026, 11, 1, 1, 5, 0, 0, time.FixedZone("EST", -5*60*60))
 
-	seed := []struct {
-		resourceType string
-		id           string
-		payload      string
+	// Seed pre-upgrade misrouted capability requests across generic resources,
+	// FTS, and typed charges/payouts tables, alongside real payments and edge cases.
+	if err := sA.UpsertCapabilityRequests(json.RawMessage(`{"id":"cr-ind-a","account_id":"acct-a","category":"customer_type","type":"individuals","status":"active","enable":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sA.Upsert("capability-requests", "cr-leg-a", json.RawMessage(`{"id":"cr-leg-a","accounts_id":"acct-a","type":"businesses","status":"in_review"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sA.UpsertCharges(json.RawMessage(`{"id":"cr-chg-a","account_id":"acct-a","category":"payment_type","Type":"charges","status":"active","enable":true,"marker":"migrated_chg_token"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sA.UpsertPayouts(json.RawMessage(`{"id":"cr-pay-a","parent_id":"acct-a","type":"payouts","status":"in_review","marker":"migrated_pay_token"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sA.UpsertCharges(json.RawMessage(`{"id":"cr-no-owner","type":"charges","status":"inactive","marker":"no_owner_token"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sA.UpsertCharges(json.RawMessage(`{"id":"cr-chg-b","account_id":"acct-b","parent_id":"acct-b","type":"charges","status":"active"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Canonical copy is ten minutes newer across the DST rollback; migration must preserve it.
+	if err := sA.UpsertCharges(json.RawMessage(`{"id":"cr-newer-canonical","account_id":"acct-a","type":"charges","status":"stale"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sA.UpsertCapabilityRequests(json.RawMessage(`{"id":"cr-newer-canonical","account_id":"acct-a","type":"charges","status":"fresh"}`)); err != nil {
+		t.Fatal(err)
+	}
+	setUpdatedAt(sA, "charges", "cr-newer-canonical", t1)
+	setUpdatedAt(sA, "capability_requests", "cr-newer-canonical", t2)
+
+	// Misrouted copy is ten minutes newer than canonical copy with an offset zone.
+	if err := sA.UpsertCapabilityRequests(json.RawMessage(`{"id":"cr-newer-misrouted","account_id":"acct-a","type":"payouts","status":"stale"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sA.UpsertPayouts(json.RawMessage(`{"id":"cr-newer-misrouted","account_id":"acct-a","type":"payouts","status":"fresh"}`)); err != nil {
+		t.Fatal(err)
+	}
+	setUpdatedAt(sA, "capability_requests", "cr-newer-misrouted", t1.In(time.FixedZone("+0545", 5*3600+45*60)))
+	setUpdatedAt(sA, "payouts", "cr-newer-misrouted", t2)
+
+	// Tied timestamp: canonical capability_requests must win over misrouted charges.
+	if err := sA.UpsertCharges(json.RawMessage(`{"id":"cr-tie","account_id":"acct-a","type":"charges","status":"stale-tie"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sA.UpsertCapabilityRequests(json.RawMessage(`{"id":"cr-tie","account_id":"acct-a","type":"charges","status":"winner-tie"}`)); err != nil {
+		t.Fatal(err)
+	}
+	setUpdatedAt(sA, "charges", "cr-tie", t1)
+	setUpdatedAt(sA, "capability_requests", "cr-tie", t1)
+
+	// Legacy hyphenated row is newer than misrouted row: preserving updated_at on migration keeps legacy newer.
+	if err := sA.UpsertCharges(json.RawMessage(`{"id":"cr-newer-legacy","account_id":"acct-a","type":"charges","status":"stale-from-charges"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sA.Upsert("capability-requests", "cr-newer-legacy", json.RawMessage(`{"id":"cr-newer-legacy","account_id":"acct-a","type":"charges","status":"fresh-legacy"}`)); err != nil {
+		t.Fatal(err)
+	}
+	setUpdatedAt(sA, "charges", "cr-newer-legacy", t1)
+	setUpdatedAt(sA, "capability-requests", "cr-newer-legacy", t2)
+
+	// Orphaned misrouted rows present only in typed charges/payouts tables.
+	if _, err := sA.db.Exec(
+		`INSERT INTO "charges" ("scope_environment", "scope_account", "id", "data") VALUES (?, ?, ?, ?)`,
+		scopeA.Environment, scopeA.Account, "cr-orphan-chg", `{"id":"cr-orphan-chg","account_id":"acct-a","type":"charges","status":"active"}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sA.db.Exec(
+		`INSERT INTO "payouts" ("scope_environment", "scope_account", "id", "data") VALUES (?, ?, ?, ?)`,
+		scopeA.Environment, scopeA.Account, "cr-orphan-pay", `{"id":"cr-orphan-pay","account_id":"acct-a","Type":"payouts","status":"active"}`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Malformed non-JSON raw charge row and real/adversarial payment rows must stay untouched.
+	if err := sA.Upsert("charges", "charges", json.RawMessage(`<html>err</html>`)); err != nil {
+		t.Fatal(err)
+	}
+	untouchedCharges := []struct {
+		id      string
+		payload string
 	}{
-		// acct-a capability requests across every storage location and owner field.
-		{"capability_requests", "cr-ind-a", `{"id":"cr-ind-a","account_id":"acct-a","category":"customer_type","type":"individuals","status":"active","enable":true}`},
-		{"capability-requests", "cr-leg-a", `{"id":"cr-leg-a","accounts_id":"acct-a","type":"businesses","status":"in_review"}`},
-		{"charges", "cr-chg-a", `{"id":"cr-chg-a","account_id":"acct-a","parent_id":"acct-a","category":"payment_type","type":"charges","status":"active","enable":true}`},
-		{"payouts", "cr-pay-a", `{"id":"cr-pay-a","parent_id":"acct-a","type":"payouts","status":"in_review"}`},
-
-		// acct-b capability requests must never appear for acct-a.
-		{"capability_requests", "cr-ind-b", `{"id":"cr-ind-b","account_id":"acct-b","type":"individuals","status":"active"}`},
-		{"charges", "cr-chg-b", `{"id":"cr-chg-b","account_id":"acct-b","parent_id":"acct-b","type":"charges","status":"active"}`},
-		{"payouts", "cr-pay-b", `{"id":"cr-pay-b","account_id":"acct-b","parent_id":"acct-b","type":"payouts","status":"active"}`},
-
-		{"charges", "charges", `<html>err</html>`},
-
-		// Real Charge and Payout payment rows (schema-compliant and adversarial synthetic shapes).
-		{"charges", "chg-real-1", `{"id":"chg-real-1","paykey":"pk_1","amount":10000,"currency":"USD","payment_date":"2026-01-15","status":"paid"}`},
-		{"payouts", "pay-real-1", `{"id":"pay-real-1","paykey":"pk_2","amount":5000,"currency":"USD","payment_date":"2026-01-15","status":"paid"}`},
-		{"charges", "chg-with-acct", `{"id":"chg-with-acct","account_id":"acct-a","paykey":"pk_3","amount":2500,"payment_date":"2026-01-15","status":"paid"}`},
-		{"charges", "chg-adv-paykey", `{"id":"chg-adv-paykey","account_id":"acct-a","type":"charges","paykey":"pk_4","status":"paid"}`},
-		{"charges", "chg-adv-paykey-null", `{"id":"chg-adv-paykey-null","account_id":"acct-a","type":"charges","paykey":null,"status":"paid"}`},
-		{"charges", "chg-adv-amount-zero", `{"id":"chg-adv-amount-zero","account_id":"acct-a","type":"charges","amount":0,"status":"paid"}`},
-		{"payouts", "pay-adv-date", `{"id":"pay-adv-date","parent_id":"acct-a","type":"payouts","payment_date":"2026-01-15","status":"paid"}`},
-
-		// Mismatched discriminator under charges/payouts must not match.
-		{"charges", "cr-wrong-bucket-1", `{"id":"cr-wrong-bucket-1","account_id":"acct-a","type":"payouts","status":"active"}`},
-		{"payouts", "cr-wrong-bucket-2", `{"id":"cr-wrong-bucket-2","account_id":"acct-a","type":"charges","status":"active"}`},
-		{"charges", "cr-null-type", `{"id":"cr-null-type","account_id":"acct-a","type":null,"Type":"charges"}`},
+		{"chg-real-1", `{"id":"chg-real-1","paykey":"pk_1","amount":10000,"currency":"USD","payment_date":"2026-01-15","status":"paid"}`},
+		{"chg-with-acct", `{"id":"chg-with-acct","account_id":"acct-a","paykey":"pk_3","amount":2500,"payment_date":"2026-01-15","status":"paid"}`},
+		{"chg-adv-paykey", `{"id":"chg-adv-paykey","account_id":"acct-a","type":"charges","paykey":"pk_4","status":"paid"}`},
+		{"chg-adv-paykey-null", `{"id":"chg-adv-paykey-null","account_id":"acct-a","type":"charges","paykey":null,"status":"paid"}`},
+		{"chg-adv-amount-zero", `{"id":"chg-adv-amount-zero","account_id":"acct-a","type":"charges","amount":0,"status":"paid"}`},
+		{"cr-wrong-bucket-1", `{"id":"cr-wrong-bucket-1","account_id":"acct-a","type":"payouts","status":"active"}`},
+		{"cr-null-type", `{"id":"cr-null-type","account_id":"acct-a","type":null,"Type":"charges"}`},
+	}
+	for _, row := range untouchedCharges {
+		if err := sA.UpsertCharges(json.RawMessage(row.payload)); err != nil {
+			t.Fatalf("seed charge %s: %v", row.id, err)
+		}
+	}
+	untouchedPayouts := []struct {
+		id      string
+		payload string
+	}{
+		{"pay-real-1", `{"id":"pay-real-1","paykey":"pk_2","amount":5000,"currency":"USD","payment_date":"2026-01-15","status":"paid"}`},
+		{"pay-adv-date", `{"id":"pay-adv-date","parent_id":"acct-a","type":"payouts","payment_date":"2026-01-15","status":"paid"}`},
+		{"cr-wrong-bucket-2", `{"id":"cr-wrong-bucket-2","account_id":"acct-a","type":"charges","status":"active"}`},
+	}
+	for _, row := range untouchedPayouts {
+		if err := sA.UpsertPayouts(json.RawMessage(row.payload)); err != nil {
+			t.Fatalf("seed payout %s: %v", row.id, err)
+		}
+	}
+	if err := sA.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	for _, row := range seed {
-		if err := s.Upsert(row.resourceType, row.id, json.RawMessage(row.payload)); err != nil {
-			t.Fatalf("upsert %s/%s: %v", row.resourceType, row.id, err)
+	// Seed a second scope before closing so both scopes are unmigrated prior to first reopen.
+	if err := sB.UpsertCharges(json.RawMessage(`{"id":"cr-scope-b","account_id":"acct-sb","type":"charges","status":"active"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sB.UpsertCharges(json.RawMessage(`{"id":"chg-scope-b","paykey":"pk_sb","amount":500,"payment_date":"2026-02-01","status":"paid"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := sB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reopening via scopeA must migrate all scopes cleanly and keep schema version 3.
+	verifyScopeA := func(pass string) {
+		t.Helper()
+		s, err := Open(dbPath, scopeA)
+		if err != nil {
+			t.Fatalf("%s: reopen scopeA: %v", pass, err)
+		}
+		defer s.Close()
+
+		ver, err := s.SchemaVersion()
+		if err != nil {
+			t.Fatalf("%s: SchemaVersion: %v", pass, err)
+		}
+		if ver != StoreSchemaVersion {
+			t.Fatalf("%s: schema version = %d, want %d", pass, ver, StoreSchemaVersion)
+		}
+
+		rows, err := s.ListAccountCapabilityRequests("acct-a")
+		if err != nil {
+			t.Fatalf("%s: ListAccountCapabilityRequests(acct-a): %v", pass, err)
+		}
+		got := decodeRowIDsAndStatuses(t, rows)
+		want := map[string]string{
+			"cr-ind-a":           "active",
+			"cr-leg-a":           "in_review",
+			"cr-chg-a":           "active",
+			"cr-pay-a":           "in_review",
+			"cr-newer-canonical": "fresh",
+			"cr-newer-misrouted": "fresh",
+			"cr-tie":             "winner-tie",
+			"cr-newer-legacy":    "fresh-legacy",
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s: acct-a capability requests = %v, want %v", pass, got, want)
+		}
+		for id, wantStatus := range want {
+			if got[id] != wantStatus {
+				t.Errorf("%s: acct-a %q status = %q, want %q", pass, id, got[id], wantStatus)
+			}
+		}
+
+		// No-owner misrouted row must survive in generic resources[capability_requests] and leave charges.
+		if _, err := s.Get("capability_requests", "cr-no-owner"); err != nil {
+			t.Errorf("%s: expected cr-no-owner in capability_requests: %v", pass, err)
+		}
+		if _, err := s.Get("charges", "cr-no-owner"); err == nil {
+			t.Errorf("%s: cr-no-owner still present in charges", pass)
+		}
+
+		// Normalized parent_id must be stamped on migrated cr-chg-a in both generic and typed tables.
+		rawChgCR, err := s.Get("capability_requests", "cr-chg-a")
+		if err != nil {
+			t.Fatalf("%s: get migrated cr-chg-a: %v", pass, err)
+		}
+		var chgCRObj map[string]any
+		if err := json.Unmarshal(rawChgCR, &chgCRObj); err != nil {
+			t.Fatalf("%s: unmarshal cr-chg-a: %v", pass, err)
+		}
+		if chgCRObj["parent_id"] != "acct-a" {
+			t.Errorf("%s: migrated cr-chg-a parent_id = %v, want acct-a", pass, chgCRObj["parent_id"])
+		}
+
+		// Malformed non-JSON raw charge row must remain untouched.
+		rawHTML, err := s.Get("charges", "charges")
+		if err != nil || string(rawHTML) != `<html>err</html>` {
+			t.Errorf("%s: malformed charge row = (%q, %v), want <html>err</html>", pass, string(rawHTML), err)
+		}
+
+		// Generic charges/payouts must contain only the untouched rows (no migrated capability requests).
+		chargeRows, err := s.List("charges", 0)
+		if err != nil {
+			t.Fatalf("%s: list charges: %v", pass, err)
+		}
+		chargeIDs := decodeResourceIDs(t, chargeRows)
+		if len(chargeIDs) != len(untouchedCharges) {
+			t.Errorf("%s: generic charges IDs = %v, want %d untouched rows", pass, chargeIDs, len(untouchedCharges))
+		}
+		for _, row := range untouchedCharges {
+			if !chargeIDs[row.id] {
+				t.Errorf("%s: missing untouched charge %q in generic resources", pass, row.id)
+			}
+		}
+		payoutRows, err := s.List("payouts", 0)
+		if err != nil {
+			t.Fatalf("%s: list payouts: %v", pass, err)
+		}
+		payoutIDs := decodeResourceIDs(t, payoutRows)
+		if len(payoutIDs) != len(untouchedPayouts) {
+			t.Errorf("%s: generic payouts IDs = %v, want %d untouched rows", pass, payoutIDs, len(untouchedPayouts))
+		}
+		for _, row := range untouchedPayouts {
+			if !payoutIDs[row.id] {
+				t.Errorf("%s: missing untouched payout %q in generic resources", pass, row.id)
+			}
+		}
+
+		// Typed charges/payouts must exclude migrated and orphaned capability requests and keep real payments.
+		typedCharges := scanTableIDs(t, s, "charges")
+		if len(typedCharges) != len(untouchedCharges) {
+			t.Errorf("%s: typed charges = %v, want %d untouched rows", pass, typedCharges, len(untouchedCharges))
+		}
+		typedPayouts := scanTableIDs(t, s, "payouts")
+		if len(typedPayouts) != len(untouchedPayouts) {
+			t.Errorf("%s: typed payouts = %v, want %d untouched rows", pass, typedPayouts, len(untouchedPayouts))
+		}
+		typedCapReqs := scanTableIDs(t, s, "capability_requests")
+		for _, id := range []string{"cr-ind-a", "cr-chg-a", "cr-pay-a", "cr-chg-b", "cr-newer-canonical", "cr-newer-misrouted", "cr-tie", "cr-newer-legacy"} {
+			if !typedCapReqs[id] {
+				t.Errorf("%s: typed capability_requests missing %q (got %v)", pass, id, typedCapReqs)
+			}
+		}
+		if typedCapReqs["cr-no-owner"] {
+			t.Errorf("%s: typed capability_requests should not contain ownerless cr-no-owner", pass)
+		}
+
+		// FTS entries must move out of charges/payouts and into capability_requests.
+		for _, tc := range []struct {
+			resourceType string
+			query        string
+			wantCount    int
+		}{
+			{"charges", "migrated_chg_token", 0},
+			{"payouts", "migrated_pay_token", 0},
+			{"charges", "no_owner_token", 0},
+			{"capability_requests", "migrated_chg_token", 1},
+			{"capability_requests", "migrated_pay_token", 1},
+			{"capability_requests", "no_owner_token", 1},
+		} {
+			hits, err := s.SearchTyped(tc.resourceType, tc.query, 10)
+			if err != nil {
+				t.Fatalf("%s: SearchTyped(%q, %q): %v", pass, tc.resourceType, tc.query, err)
+			}
+			if len(hits) != tc.wantCount {
+				t.Errorf("%s: SearchTyped(%q, %q) = %d hits, want %d", pass, tc.resourceType, tc.query, len(hits), tc.wantCount)
+			}
 		}
 	}
 
-	rows, err := s.ListAccountCapabilityRequests(acctA)
+	verifyScopeA("first-reopen")
+	verifyScopeA("second-reopen-idempotent")
+
+	// Verify scopeB was also migrated by the Open on scopeA.
+	sBCheck, err := Open(dbPath, scopeB)
 	if err != nil {
-		t.Fatalf("ListAccountCapabilityRequests(%q): %v", acctA, err)
+		t.Fatalf("reopen scopeB: %v", err)
 	}
-	got := decodeRowIDsAndStatuses(t, rows)
-	want := map[string]string{
-		"cr-ind-a": "active",
-		"cr-leg-a": "in_review",
-		"cr-chg-a": "active",
-		"cr-pay-a": "in_review",
+	defer sBCheck.Close()
+	sbCapReqs, err := sBCheck.ListAccountCapabilityRequests("acct-sb")
+	if err != nil {
+		t.Fatalf("scopeB ListAccountCapabilityRequests: %v", err)
 	}
-	if len(got) != len(want) {
-		t.Fatalf("got %d rows (%v), want %d (%v)", len(got), got, len(want), want)
+	if got := decodeRowIDsAndStatuses(t, sbCapReqs); len(got) != 1 || got["cr-scope-b"] != "active" {
+		t.Errorf("scopeB capability requests = %v, want cr-scope-b=active", got)
 	}
-	for id, wantStatus := range want {
-		if got[id] != wantStatus {
-			t.Errorf("row %q status = %q, want %q", id, got[id], wantStatus)
-		}
+	sbCharges := scanTableIDs(t, sBCheck, "charges")
+	if len(sbCharges) != 1 || !sbCharges["chg-scope-b"] {
+		t.Errorf("scopeB typed charges = %v, want only chg-scope-b", sbCharges)
 	}
 }
 
@@ -125,25 +396,25 @@ func TestListAccountCapabilityRequestsDeduplicationTieBreakAndOwnership(t *testi
 	t1 := time.Date(2026, 11, 1, 1, 55, 0, 0, time.FixedZone("EDT", -4*60*60))
 	t2 := time.Date(2026, 11, 1, 1, 5, 0, 0, time.FixedZone("EST", -5*60*60))
 
-	if err := s.Upsert("charges", "cr-newer-canonical", json.RawMessage(`{"id":"cr-newer-canonical","account_id":"acct-1","type":"charges","status":"stale"}`)); err != nil {
+	if err := s.Upsert("capability-requests", "cr-newer-canonical", json.RawMessage(`{"id":"cr-newer-canonical","account_id":"acct-1","type":"charges","status":"stale"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Upsert("capability_requests", "cr-newer-canonical", json.RawMessage(`{"id":"cr-newer-canonical","account_id":"acct-1","type":"charges","status":"fresh"}`)); err != nil {
 		t.Fatal(err)
 	}
-	setUpdatedAt("charges", "cr-newer-canonical", t1)
+	setUpdatedAt("capability-requests", "cr-newer-canonical", t1)
 	setUpdatedAt("capability_requests", "cr-newer-canonical", t2)
 
-	if err := s.Upsert("capability_requests", "cr-newer-dispatched", json.RawMessage(`{"id":"cr-newer-dispatched","account_id":"acct-1","type":"payouts","status":"stale"}`)); err != nil {
+	if err := s.Upsert("capability_requests", "cr-newer-legacy", json.RawMessage(`{"id":"cr-newer-legacy","account_id":"acct-1","type":"payouts","status":"stale"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Upsert("payouts", "cr-newer-dispatched", json.RawMessage(`{"id":"cr-newer-dispatched","account_id":"acct-1","type":"payouts","status":"fresh"}`)); err != nil {
+	if err := s.Upsert("capability-requests", "cr-newer-legacy", json.RawMessage(`{"id":"cr-newer-legacy","account_id":"acct-1","type":"payouts","status":"fresh"}`)); err != nil {
 		t.Fatal(err)
 	}
-	setUpdatedAt("capability_requests", "cr-newer-dispatched", t1.In(time.FixedZone("+0545", 5*3600+45*60)))
-	setUpdatedAt("payouts", "cr-newer-dispatched", t2)
+	setUpdatedAt("capability_requests", "cr-newer-legacy", t1.In(time.FixedZone("+0545", 5*3600+45*60)))
+	setUpdatedAt("capability-requests", "cr-newer-legacy", t2)
 
-	for _, rt := range []string{"payouts", "capability-requests", "capability_requests"} {
+	for _, rt := range []string{"capability-requests", "capability_requests"} {
 		status := "loser-" + rt
 		if rt == "capability_requests" {
 			status = "winner-canonical"
@@ -154,25 +425,18 @@ func TestListAccountCapabilityRequestsDeduplicationTieBreakAndOwnership(t *testi
 		setUpdatedAt(rt, "cr-tie-canonical", t1)
 	}
 
-	for _, rt := range []string{"charges", "capability-requests"} {
-		status := "loser-" + rt
-		if rt == "capability-requests" {
-			status = "winner-legacy"
-		}
-		if err := s.Upsert(rt, "cr-tie-legacy", json.RawMessage(`{"id":"cr-tie-legacy","account_id":"acct-1","type":"charges","status":"`+status+`"}`)); err != nil {
-			t.Fatal(err)
-		}
-		setUpdatedAt(rt, "cr-tie-legacy", t1)
-	}
-
-	if err := s.Upsert("charges", "cr-reassigned", json.RawMessage(`{"id":"cr-reassigned","account_id":"acct-1","type":"charges","status":"old-owner"}`)); err != nil {
+	if err := s.Upsert("capability-requests", "cr-reassigned", json.RawMessage(`{"id":"cr-reassigned","account_id":"acct-1","type":"charges","status":"old-owner"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Upsert("capability_requests", "cr-reassigned", json.RawMessage(`{"id":"cr-reassigned","account_id":"acct-2","type":"charges","status":"new-owner"}`)); err != nil {
 		t.Fatal(err)
 	}
-	setUpdatedAt("charges", "cr-reassigned", t1)
+	setUpdatedAt("capability-requests", "cr-reassigned", t1)
 	setUpdatedAt("capability_requests", "cr-reassigned", t2)
+
+	if err := s.Upsert("capability_requests", "malformed", json.RawMessage(`<html>err</html>`)); err != nil {
+		t.Fatal(err)
+	}
 
 	acct1Rows, err := s.ListAccountCapabilityRequests("acct-1")
 	if err != nil {
@@ -180,10 +444,9 @@ func TestListAccountCapabilityRequestsDeduplicationTieBreakAndOwnership(t *testi
 	}
 	got1 := decodeRowIDsAndStatuses(t, acct1Rows)
 	want1 := map[string]string{
-		"cr-newer-canonical":  "fresh",
-		"cr-newer-dispatched": "fresh",
-		"cr-tie-canonical":    "winner-canonical",
-		"cr-tie-legacy":       "winner-legacy",
+		"cr-newer-canonical": "fresh",
+		"cr-newer-legacy":    "fresh",
+		"cr-tie-canonical":   "winner-canonical",
 	}
 	if len(got1) != len(want1) {
 		t.Fatalf("acct-1 got %d rows (%v), want %d (%v)", len(got1), got1, len(want1), want1)
