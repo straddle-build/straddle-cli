@@ -229,7 +229,7 @@ func (c *Client) cacheKey(path string, params map[string]string, headers map[str
 	// flipping a value back to unset misses the warm cache and surfaces
 	// the actionable error from buildURL instead of returning stale data.
 	if c.Config != nil {
-		key += "|template_vars=" + stringMapCacheKey(c.Config.TemplateVars)
+		key += "|template_vars=" + stringMapCacheKey(c.Config.EffectiveTemplateVars())
 	}
 	key += normalizedHeaderKey("request_headers", headers)
 	h := sha256.Sum256([]byte(key))
@@ -547,7 +547,7 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 	// quietly sending a literal "{shop}" to the API.
 	var endpointVars map[string]string
 	if c.Config != nil {
-		endpointVars = c.Config.TemplateVars
+		endpointVars = c.Config.EffectiveTemplateVars()
 	}
 	targetURL, urlErr := buildURL(c.BaseURL, path, endpointVars)
 	if urlErr != nil {

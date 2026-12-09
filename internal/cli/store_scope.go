@@ -90,7 +90,7 @@ func platformContext(ctx context.Context) (straddleacct.Context, error) {
 func withRequestScope(ctx context.Context, c *client.Client) (context.Context, store.Scope, error) {
 	var templateVars map[string]string
 	if c.Config != nil {
-		templateVars = c.Config.TemplateVars
+		templateVars = c.Config.EffectiveTemplateVars()
 	}
 	scope, err := storeScopeFor(ctx, c.BaseURL, templateVars)
 	if err != nil {
@@ -111,7 +111,7 @@ func localStoreScope(ctx context.Context) (store.Scope, error) {
 	if err != nil {
 		return store.Scope{}, configErr(err)
 	}
-	return storeScopeFor(ctx, cfg.EffectiveBaseURL(), cfg.TemplateVars)
+	return storeScopeFor(ctx, cfg.EffectiveBaseURL(), cfg.EffectiveTemplateVars())
 }
 
 // storeScopeFor resolves the scope for an explicit API base URL, used by

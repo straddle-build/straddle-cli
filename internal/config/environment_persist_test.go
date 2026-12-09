@@ -78,8 +78,11 @@ func TestLoad_EnvOverridesFileEnvironment(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := cfg.TemplateVars["environment"]; got != tc.want {
-				t.Fatalf("TemplateVars[environment] = %q, want %q (env override)", got, tc.want)
+			if got := cfg.EffectiveTemplateVars()["environment"]; got != tc.want {
+				t.Fatalf("EffectiveTemplateVars()[environment] = %q, want %q (env override)", got, tc.want)
+			}
+			if tc.file == "" && cfg.TemplateVars["environment"] != "sandbox" {
+				t.Fatalf("TemplateVars[environment] = %q, want sandbox (env override must not mutate file field)", cfg.TemplateVars["environment"])
 			}
 		})
 	}
@@ -132,6 +135,25 @@ func TestLoad_DefaultsToSandboxWhenMissing(t *testing.T) {
 		}
 		if got := cfg.TemplateVars["shop"]; got != "acme" {
 			t.Fatalf("TemplateVars[shop] = %q, want acme (other keys untouched)", got)
+		}
+	})
+
+	t.Run("file with empty environment key", func(t *testing.T) {
+		for _, raw := range []string{"", "   "} {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte("[template_vars]\nenvironment = '"+raw+"'\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.EffectiveTemplateVars()["environment"]; got != "sandbox" {
+				t.Fatalf("raw=%q: EffectiveTemplateVars()[environment] = %q, want sandbox", raw, got)
+			}
+			if got := cfg.TemplateVars["environment"]; got != "sandbox" {
+				t.Fatalf("raw=%q: TemplateVars[environment] = %q, want sandbox", raw, got)
+			}
 		}
 	})
 }
@@ -193,67 +215,105 @@ func TestSaveTokens_PreservesFileEnvironment(t *testing.T) {
 	}
 }
 
-// TestEnvSetThenUnsetInSameProcess reproduces the bug's process-lifetime flap:
-// the env var is set, Load+SaveTokens persists it; then the env var is unset
-// and a fresh Load must return the persisted value, not "sandbox". This is the
-// scenario where the production value "survives a save" exactly as the
-// field's own struct comment promises — previously it was destroyed by the
-// next load.
+// TestEnvSetThenUnsetInSameProcess verifies that a process-level
+// STRADDLE_ENVIRONMENT override does not leak into config.toml on SaveTokens:
+// a subsequent load with STRADDLE_ENVIRONMENT unset must see the persisted
+// file value (or the "sandbox" default when none was saved).
 func TestEnvSetThenUnsetInSameProcess(t *testing.T) {
 	t.Setenv("STRADDLE_API_KEY", "")
 	t.Setenv("STRADDLE_BASE_URL", "")
 	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("[template_vars]\nenvironment = 'production'\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-	// env set: Load + SaveTokens persists the env-derived environment.
-	t.Setenv("STRADDLE_ENVIRONMENT", "production")
+	// env set to sandbox for one invocation: runtime uses sandbox, disk keeps production.
+	t.Setenv("STRADDLE_ENVIRONMENT", "sandbox")
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.TemplateVars["environment"]; got != "production" {
-		t.Fatalf("env-set load: TemplateVars[environment] = %q, want production", got)
+	if got := cfg.EffectiveTemplateVars()["environment"]; got != "sandbox" {
+		t.Fatalf("env-set load: EffectiveTemplateVars()[environment] = %q, want sandbox", got)
 	}
 	if err := cfg.SaveTokens("", "", "fixture-token", "", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 
-	// env unset: a fresh Load must honor the persisted file value.
+	// env unset: a fresh Load must still see production from disk.
 	t.Setenv("STRADDLE_ENVIRONMENT", "")
 	reloaded, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := reloaded.TemplateVars["environment"]; got != "production" {
-		t.Fatalf("env-unset load: TemplateVars[environment] = %q, want production (persisted value preserved)", got)
+	if got := reloaded.EffectiveTemplateVars()["environment"]; got != "production" {
+		t.Fatalf("env-unset load: EffectiveTemplateVars()[environment] = %q, want production (saved value preserved)", got)
 	}
 }
 
-// TestSaveTokens_PersistsEnvDerivedEnvironment pins that the env-derived
-// environment value IS persisted to disk (the file is the durable source of
-// truth once the env var is removed), matching the field's documented role
-// as a serializable map. This guards the inverse of the bug: the env-derived
-// override must reach disk when no file value exists, otherwise the resolved
-// environment would regress to "sandbox" on the next env-unset load.
-func TestSaveTokens_PersistsEnvDerivedEnvironment(t *testing.T) {
+// TestSaveTokens_DoesNotPersistEnvDerivedEnvironment pins that
+// STRADDLE_ENVIRONMENT is a runtime-only override (matching STRADDLE_BASE_URL
+// and STRADDLE_API_KEY): SaveTokens and ClearTokens never write the temporary
+// env override into config.toml.
+func TestSaveTokens_DoesNotPersistEnvDerivedEnvironment(t *testing.T) {
 	t.Setenv("STRADDLE_API_KEY", "")
 	t.Setenv("STRADDLE_BASE_URL", "")
-	path := filepath.Join(t.TempDir(), "config.toml")
 
-	t.Setenv("STRADDLE_ENVIRONMENT", "production")
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cfg.SaveTokens("", "", "fixture-token", "", time.Time{}); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "environment = 'production'") {
-		t.Fatalf("save did not persist the env-derived environment:\n%s", data)
-	}
+	t.Run("preserves saved production on SaveTokens and ClearTokens", func(t *testing.T) {
+		for _, op := range []string{"SaveTokens", "ClearTokens"} {
+			t.Run(op, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "config.toml")
+				if err := os.WriteFile(path, []byte("[template_vars]\nenvironment = 'production'\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("STRADDLE_ENVIRONMENT", "sandbox")
+				cfg, err := config.Load(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := cfg.EffectiveTemplateVars()["environment"]; got != "sandbox" {
+					t.Fatalf("EffectiveTemplateVars()[environment] = %q, want sandbox", got)
+				}
+				if op == "SaveTokens" {
+					err = cfg.SaveTokens("", "", "fixture-token", "", time.Time{})
+				} else {
+					err = cfg.ClearTokens()
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(data), "environment = 'production'") {
+					t.Fatalf("%s overwrote saved production environment on disk:\n%s", op, data)
+				}
+			})
+		}
+	})
+
+	t.Run("does not persist env override when no file value exists", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		t.Setenv("STRADDLE_ENVIRONMENT", "production")
+		cfg, err := config.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.EffectiveTemplateVars()["environment"]; got != "production" {
+			t.Fatalf("EffectiveTemplateVars()[environment] = %q, want production", got)
+		}
+		if err := cfg.SaveTokens("", "", "fixture-token", "", time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "environment = 'production'") {
+			t.Fatalf("SaveTokens leaked runtime STRADDLE_ENVIRONMENT to disk:\n%s", data)
+		}
+	})
 }
 
 // TestLoad_PreservesOtherTemplateVars confirms the fix is scoped to the
