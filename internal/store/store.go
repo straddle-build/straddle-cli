@@ -6,6 +6,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1329,21 +1331,89 @@ func (s *Store) List(resourceType string, limit int) ([]json.RawMessage, error) 
 	))
 }
 
-// ListAccountCapabilityRequests includes write-through rows from older CLIs.
-// Pick the latest stored copy before applying ownership so a superseded row
-// cannot make the same request visible under two accounts.
+// ListAccountCapabilityRequests returns every stored capability request owned
+// by accountID, including legacy capability-requests writes and payment
+// capability requests routed into charges/payouts by sync's discriminator
+// dispatcher. Pick the latest stored copy before applying ownership so a
+// superseded row cannot make the same request visible under two accounts.
 func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessage, error) {
-	return collectResourceRows(s.db.Query(`
-		WITH versions AS (
-			SELECT data, updated_at, row_number() OVER (
-				PARTITION BY id ORDER BY updated_at DESC, resource_type DESC
-			) AS version
-			FROM resources WHERE scope_environment = ? AND scope_account = ?
-			  AND resource_type IN ('capability_requests', 'capability-requests')
-		)
-		SELECT data FROM versions WHERE version = 1 AND coalesce(
-			nullif(data ->> '$.accounts_id', ''), nullif(data ->> '$.account_id', ''), data ->> '$.parent_id'
-		) = ? ORDER BY updated_at DESC`, s.scope.Environment, s.scope.Account, accountID))
+	// Keep real payments out of the result set in SQLite. CASE is lazy:
+	// raw response bodies never reach the JSON discriminator or owner lookup.
+	rows, err := s.db.Query(`
+		SELECT id, updated_at,
+			CASE resource_type WHEN 'capability_requests' THEN 0 WHEN 'capability-requests' THEN 1
+				WHEN 'charges' THEN 2 ELSE 3 END,
+			CASE WHEN coalesce(nullif(data ->> '$.accounts_id', ''), nullif(data ->> '$.account_id', ''), data ->> '$.parent_id') = ?
+				THEN data END
+		FROM resources WHERE scope_environment = ? AND scope_account = ?
+		  AND resource_type IN ('capability_requests', 'capability-requests', 'charges', 'payouts')
+		  AND CASE
+			WHEN NOT json_valid(data) THEN 0
+			WHEN resource_type IN ('capability_requests', 'capability-requests') THEN 1
+			ELSE (CASE WHEN json_type(data, '$.type') IS NULL THEN data ->> '$.Type' ELSE data ->> '$.type' END) = resource_type
+				AND json_type(data, '$.paykey') IS NULL
+				AND json_type(data, '$.amount') IS NULL
+				AND json_type(data, '$.payment_date') IS NULL
+		  END`, accountID, s.scope.Environment, s.scope.Account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type version struct {
+		id        string
+		updatedAt time.Time
+		priority  int
+		data      []byte // nil when this copy belongs to another account
+	}
+	var versions []version
+	for rows.Next() {
+		var v version
+		var updatedAt any
+		if err := rows.Scan(&v.id, &updatedAt, &v.priority, &v.data); err != nil {
+			return nil, err
+		}
+		v.updatedAt, err = resourceUpdateTime(updatedAt)
+		if err != nil {
+			return nil, err
+		}
+		versions = append(versions, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// The DATETIME column retains the writer's local offset. Sort the
+	// decoded instants, not SQLite's text, before picking one copy per ID.
+	slices.SortFunc(versions, func(a, b version) int {
+		return cmp.Or(b.updatedAt.Compare(a.updatedAt), cmp.Compare(a.id, b.id), cmp.Compare(a.priority, b.priority))
+	})
+	seen := make(map[string]bool)
+	var results []json.RawMessage
+	for _, v := range versions {
+		if seen[v.id] {
+			continue
+		}
+		seen[v.id] = true
+		if v.data != nil {
+			results = append(results, v.data)
+		}
+	}
+	return results, nil
+}
+
+func resourceUpdateTime(value any) (time.Time, error) {
+	switch v := value.(type) {
+	case time.Time:
+		return v, nil
+	case string:
+		// The driver returns the raw Go timestamp for zone names it can't
+		// parse (e.g. Kathmandu's "+0545"). The numeric offset is sufficient.
+		if fields := strings.Fields(v); len(fields) >= 3 {
+			return time.Parse("2006-01-02 15:04:05 -0700", strings.Join(fields[:3], " "))
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid resources.updated_at: %v", value)
 }
 
 func collectResourceRows(rows *sql.Rows, err error) ([]json.RawMessage, error) {
