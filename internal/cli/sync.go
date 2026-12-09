@@ -619,7 +619,7 @@ func syncResource(c interface {
 		// "primary_key_unresolved" the first time any single item
 		// fails, and the F4b "stored_count_zero_after_extraction"
 		// probe when extraction succeeded but rows still didn't land.
-		stored, extractFailures, err := upsertResourceBatch(db, resource, items)
+		stored, extractFailures, err := db.UpsertBatch(resource, items)
 		if err != nil {
 			if !humanFriendly {
 				fmt.Fprintln(out, syncErrorJSON(resource, "", err))
@@ -1046,67 +1046,6 @@ func findCursorInMap(m map[string]json.RawMessage, cursorKeys []string) string {
 	return ""
 }
 
-type discriminatorDispatch struct {
-	Field  string
-	Values map[string]string
-}
-
-var discriminatorDispatchers = map[string]discriminatorDispatch{
-	"capability_requests": {
-		Field: "type",
-		Values: map[string]string{
-			"charges": "charges",
-			"payouts": "payouts",
-		},
-	},
-}
-
-func upsertResourceBatch(db *store.Store, resource string, items []json.RawMessage) (int, int, error) {
-	if _, ok := discriminatorDispatchers[resource]; !ok {
-		return db.UpsertBatch(resource, items)
-	}
-
-	grouped := map[string][]json.RawMessage{}
-	order := []string{}
-	for _, item := range items {
-		target := resource
-		var obj map[string]any
-		if err := json.Unmarshal(item, &obj); err == nil {
-			target = resolveDiscriminatedResource(resource, obj)
-		}
-		if _, ok := grouped[target]; !ok {
-			order = append(order, target)
-		}
-		grouped[target] = append(grouped[target], item)
-	}
-
-	var stored, extractFailures int
-	for _, target := range order {
-		targetStored, targetExtractFailures, err := db.UpsertBatch(target, grouped[target])
-		if err != nil {
-			return stored, extractFailures + targetExtractFailures, err
-		}
-		stored += targetStored
-		extractFailures += targetExtractFailures
-	}
-	return stored, extractFailures, nil
-}
-
-func resolveDiscriminatedResource(resource string, obj map[string]any) string {
-	dispatcher, ok := discriminatorDispatchers[resource]
-	if !ok || dispatcher.Field == "" {
-		return resource
-	}
-	value := store.LookupFieldValue(obj, dispatcher.Field)
-	if value == nil {
-		return resource
-	}
-	if target, ok := dispatcher.Values[fmt.Sprintf("%v", value)]; ok && target != "" {
-		return target
-	}
-	return resource
-}
-
 // upsertSingleObject stores a non-array API response as a single record.
 func upsertSingleObject(db *store.Store, resource string, data json.RawMessage) error {
 	var obj map[string]any
@@ -1114,8 +1053,6 @@ func upsertSingleObject(db *store.Store, resource string, data json.RawMessage) 
 		// Not a JSON object either - store raw under resource name
 		return db.Upsert(resource, resource, data)
 	}
-
-	resource = resolveDiscriminatedResource(resource, obj)
 
 	id := extractID(resource, obj)
 	if id == "" {
@@ -1478,7 +1415,7 @@ func syncDependentResource(c interface {
 				}
 			}
 
-			stored, extractFailures, err := upsertResourceBatch(db, dep.Name, items)
+			stored, extractFailures, err := db.UpsertBatch(dep.Name, items)
 			if err != nil {
 				if humanFriendly {
 					fmt.Fprintf(os.Stderr, "\n  %s: upsert error for parent %s: %v\n", dep.Name, parentID, err)
