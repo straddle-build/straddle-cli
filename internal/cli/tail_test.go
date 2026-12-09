@@ -453,6 +453,9 @@ func TestTailHelpExamplesAndEventsTailPointer(t *testing.T) {
 	known := make(map[string]bool)
 	for _, r := range tailKnownResources() {
 		known[r] = true
+		if !strings.Contains(stdout, r) {
+			t.Errorf("tail --help must list valid resource %q; got:\n%s", r, stdout)
+		}
 	}
 
 	root := RootCmd()

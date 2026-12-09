@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,16 +23,14 @@ func newTailCmd(flags *rootFlags) *cobra.Command {
 		Use:         "tail [resource]",
 		Short:       "Stream live changes by polling the API at regular intervals",
 		Annotations: map[string]string{"mcp:read-only": "true"},
-		Long: `Tail polls a syncable resource endpoint and emits records as NDJSON to stdout
-for piping to other tools. Valid resources: accounts, customers,
-funding-events, linked-bank-accounts, organizations, paykeys, payments,
-representatives.
+		Long: fmt.Sprintf(`Tail polls a syncable resource endpoint and emits records as NDJSON to stdout
+for piping to other tools. Valid resources: %s.
 
 By default, tail polls continuously at --interval and shuts down gracefully on
 SIGTERM/SIGINT. Pass --follow=false to perform a single poll and exit.
 
 For payment-lifecycle webhook events and polling notification streams, use
-` + "`straddle events tail`" + ` instead.`,
+`+"`straddle events tail`"+` instead.`, strings.Join(tailKnownResources(), ", ")),
 		Example: `  # Poll customers every 10 seconds
   straddle tail customers --interval 10s
 
