@@ -2928,10 +2928,98 @@ func TestMigrate_AddsColumnsOnUpgrade_SyncState(t *testing.T) {
 		"last_cursor",
 		"last_synced_at",
 		"total_count",
+		"sync_status",
+		"status_reason",
+		"error_detail",
 	} {
 		if !hasColumn[want] {
 			t.Fatalf("%s column missing from sync_state after migrate", want)
 		}
+	}
+}
+
+func TestMigrateV4SyncStateDoesNotCertifyLegacyResults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_, err = raw.Exec(`PRAGMA user_version = 4;
+		CREATE TABLE sync_state (
+			scope_environment TEXT NOT NULL, scope_account TEXT NOT NULL, resource_type TEXT NOT NULL,
+			last_cursor TEXT, last_synced_at DATETIME, total_count INTEGER DEFAULT 0,
+			PRIMARY KEY(scope_environment, scope_account, resource_type));
+		INSERT INTO sync_state VALUES
+			('sandbox','','customers','',CURRENT_TIMESTAMP,4),
+			('sandbox','','payments','next',CURRENT_TIMESTAMP,2),
+			('sandbox','','paykeys',NULL,NULL,NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path, Scope{Environment: "sandbox"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	states, err := s.SyncStates()
+	if err != nil || len(states) != 3 {
+		t.Fatalf("states = %+v, %v", states, err)
+	}
+	for i, tc := range []struct{ resource, status, reason string }{
+		{"customers", "unknown", "legacy_sync_state_unknown"},
+		{"paykeys", "never_synced", "never_synced"},
+		{"payments", "incomplete", "resumable_cursor"},
+	} {
+		got, err := s.GetSyncStateRecord(tc.resource)
+		if err != nil || got != states[i] || got.Status != SyncStatus(tc.status) || got.Reason != tc.reason {
+			t.Errorf("%s: got %+v, listed %+v, err %v", tc.resource, got, states[i], err)
+		}
+	}
+}
+
+func TestSyncFailurePreservesProgress(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "data.db"), testScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.ClearSyncCursor("payments"); err != nil {
+		t.Fatal(err)
+	}
+	if states, err := s.SyncStates(); err != nil || len(states) != 0 {
+		t.Fatalf("reset created state: %+v %v", states, err)
+	}
+	fail := func() SyncState {
+		t.Helper()
+		if err := s.RecordSyncFailure("payments", SyncStatusError, "fetch_error", "Bearer "+"synthetic-test-value"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.GetSyncStateRecord("payments")
+		if err != nil || got.Status != "error" || got.Reason != "fetch_error" || got.ErrorDetail != "[REDACTED]" {
+			t.Fatalf("failure = %+v, %v", got, err)
+		}
+		return got
+	}
+	if fail().LastSyncedAt.Valid {
+		t.Fatal("first failure stamped a sync time")
+	}
+	if err := s.SaveSyncResult("payments", "next", 42, SyncStatusCapped, "max_pages_cap_hit", ""); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.GetSyncStateRecord("payments")
+	if err != nil || !before.LastSyncedAt.Valid {
+		t.Fatalf("checkpoint = %+v %v", before, err)
+	}
+	if got := fail(); got.LastSyncedAt != before.LastSyncedAt || got.TotalCount != 42 || got.LastCursor != "next" {
+		t.Fatalf("lost checkpoint: %+v", got)
+	}
+	if err := s.ClearSyncCursor("payments"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetSyncStateRecord("payments")
+	if err != nil || got.LastSyncedAt != before.LastSyncedAt || got.TotalCount != 42 || got.LastCursor != "" || got.Status != "incomplete" || got.Reason != "in_progress" || got.ErrorDetail != "" {
+		t.Fatalf("reset = %+v %v", got, err)
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/straddle-build/straddle-cli/internal/cliutil"
 	_ "modernc.org/sqlite"
 )
 
@@ -43,7 +44,7 @@ func IsUUID(s string) bool {
 // shape — adding columns, dropping indexes, changing FTS5 tokenizers —
 // so an older binary refuses to open a newer database rather than silently
 // producing wrong results against a schema it cannot read.
-const StoreSchemaVersion = 4
+const StoreSchemaVersion = 5
 
 const resourcesFTSCreateSQL = `CREATE VIRTUAL TABLE IF NOT EXISTS resources_fts USING fts5(
 	id, resource_type, content, tokenize='porter unicode61'
@@ -77,6 +78,8 @@ type Store struct {
 	// or stamps it, and the raw *sql.DB is never exposed.
 	scope Scope
 }
+
+func (s *Store) Scope() Scope { return s.scope }
 
 func validateScope(scope Scope) error {
 	if strings.TrimSpace(scope.Environment) == "" {
@@ -346,6 +349,9 @@ func (s *Store) backfillColumns(ctx context.Context, conn *sql.Conn) error {
 		{table: "sync_state", column: "last_cursor", decl: "TEXT"},
 		{table: "sync_state", column: "last_synced_at", decl: "DATETIME"},
 		{table: "sync_state", column: "total_count", decl: "INTEGER DEFAULT 0"},
+		{table: "sync_state", column: "sync_status", decl: "TEXT NOT NULL DEFAULT ''"},
+		{table: "sync_state", column: "status_reason", decl: "TEXT NOT NULL DEFAULT ''"},
+		{table: "sync_state", column: "error_detail", decl: "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.ensureColumn(ctx, conn, c.table, c.column, c.decl); err != nil {
 			return err
@@ -399,7 +405,10 @@ func (s *Store) migrate(ctx context.Context) error {
 			resource_type TEXT PRIMARY KEY,
 			last_cursor TEXT,
 			last_synced_at DATETIME,
-			total_count INTEGER DEFAULT 0
+			total_count INTEGER DEFAULT 0,
+			sync_status TEXT NOT NULL DEFAULT '',
+			status_reason TEXT NOT NULL DEFAULT '',
+			error_detail TEXT NOT NULL DEFAULT ''
 		)`,
 		resourcesFTSCreateSQL,
 		`CREATE TABLE IF NOT EXISTS "accounts" (
@@ -4118,28 +4127,72 @@ func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, 
 	return stored, extractFailures, nil
 }
 
+type SyncStatus string
+
+const (
+	SyncStatusComplete    SyncStatus = "complete"
+	SyncStatusIncomplete  SyncStatus = "incomplete"
+	SyncStatusCapped      SyncStatus = "capped"
+	SyncStatusDenied      SyncStatus = "denied"
+	SyncStatusError       SyncStatus = "error"
+	SyncStatusUnknown     SyncStatus = "unknown"
+	SyncStatusNeverSynced SyncStatus = "never_synced"
+)
+
+func syncDetail(detail string) string {
+	if detail == "" {
+		return ""
+	}
+	text, _ := cliutil.TruncateUTF8(cliutil.RedactCredentials(detail), 512)
+	return text
+}
+
 func (s *Store) SaveSyncState(resourceType, cursor string, count int) error {
+	if cursor != "" {
+		return s.SaveSyncResult(resourceType, cursor, count, SyncStatusIncomplete, "resumable_cursor", "")
+	}
+	return s.SaveSyncResult(resourceType, cursor, count, SyncStatusComplete, "", "")
+}
+
+func (s *Store) SaveSyncResult(resourceType, cursor string, count int, status SyncStatus, reason, detail string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
-		`INSERT INTO sync_state (scope_environment, scope_account, resource_type, last_cursor, last_synced_at, total_count)
-		 VALUES (?, ?, ?, ?, ?, ?)
+		`INSERT INTO sync_state (scope_environment, scope_account, resource_type, last_cursor, last_synced_at, total_count, sync_status, status_reason, error_detail)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(scope_environment, scope_account, resource_type) DO UPDATE SET last_cursor = excluded.last_cursor,
-		 last_synced_at = excluded.last_synced_at, total_count = excluded.total_count`,
-		s.scope.Environment, s.scope.Account, resourceType, cursor, time.Now(), count,
+		 last_synced_at = excluded.last_synced_at, total_count = excluded.total_count,
+		 sync_status = excluded.sync_status, status_reason = excluded.status_reason, error_detail = excluded.error_detail`,
+		s.scope.Environment, s.scope.Account, resourceType, cursor, time.Now().UTC(), count, status, reason, syncDetail(detail),
 	)
 	return err
 }
 
+func (s *Store) RecordSyncFailure(resourceType string, status SyncStatus, reason, detail string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.Exec(
+		`INSERT INTO sync_state (scope_environment, scope_account, resource_type, last_cursor, sync_status, status_reason, error_detail)
+		 VALUES (?, ?, ?, '', ?, ?, ?)
+		 ON CONFLICT(scope_environment, scope_account, resource_type) DO UPDATE SET
+		 sync_status = excluded.sync_status, status_reason = excluded.status_reason, error_detail = excluded.error_detail`,
+		s.scope.Environment, s.scope.Account, resourceType, status, reason, syncDetail(detail))
+	return err
+}
+
+func (s *Store) ClearSyncCursor(resourceType string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.Exec(
+		`UPDATE sync_state SET last_cursor = '', sync_status = ?, status_reason = 'in_progress', error_detail = ''
+		 WHERE scope_environment = ? AND scope_account = ? AND resource_type = ?`,
+		SyncStatusIncomplete, s.scope.Environment, s.scope.Account, resourceType)
+	return err
+}
+
 func (s *Store) GetSyncState(resourceType string) (cursor string, lastSynced time.Time, count int, err error) {
-	err = s.db.QueryRow(
-		`SELECT last_cursor, last_synced_at, total_count FROM sync_state WHERE scope_environment = ? AND scope_account = ? AND resource_type = ?`,
-		s.scope.Environment, s.scope.Account, resourceType,
-	).Scan(&cursor, &lastSynced, &count)
-	if err == sql.ErrNoRows {
-		return "", time.Time{}, 0, nil
-	}
-	return
+	state, err := s.GetSyncStateRecord(resourceType)
+	return state.LastCursor, state.LastSyncedAt.Time, state.TotalCount, err
 }
 
 // ListIDs returns all IDs from a resource's domain table, or from the generic
@@ -4294,12 +4347,46 @@ type SyncState struct {
 	ResourceType string
 	TotalCount   int
 	LastSyncedAt sql.NullTime
+	LastCursor   string
+	Status       SyncStatus
+	Reason       string
+	ErrorDetail  string
+}
+
+const selectSyncState = `SELECT resource_type, COALESCE(total_count, 0), last_synced_at,
+	COALESCE(last_cursor, ''), sync_status, status_reason, error_detail
+	FROM sync_state WHERE scope_environment = ? AND scope_account = ?`
+
+func scanSyncState(row interface{ Scan(...any) error }) (SyncState, error) {
+	var state SyncState
+	err := row.Scan(&state.ResourceType, &state.TotalCount, &state.LastSyncedAt, &state.LastCursor, &state.Status, &state.Reason, &state.ErrorDetail)
+	if err != nil || state.Status != "" {
+		return state, err
+	}
+	// Before v5 even capped syncs cleared the cursor.
+	switch {
+	case state.LastCursor != "":
+		state.Status, state.Reason = SyncStatusIncomplete, "resumable_cursor"
+	case state.LastSyncedAt.Valid:
+		state.Status, state.Reason = SyncStatusUnknown, "legacy_sync_state_unknown"
+	default:
+		state.Status, state.Reason = SyncStatusNeverSynced, "never_synced"
+	}
+	return state, nil
+}
+
+func (s *Store) GetSyncStateRecord(resourceType string) (SyncState, error) {
+	state, err := scanSyncState(s.db.QueryRow(selectSyncState+` AND resource_type = ?`, s.scope.Environment, s.scope.Account, resourceType))
+	if errors.Is(err, sql.ErrNoRows) {
+		return SyncState{ResourceType: resourceType, Status: SyncStatusNeverSynced, Reason: "never_synced"}, nil
+	}
+	return state, err
 }
 
 // SyncStates lists the sync checkpoints recorded in the store's scope.
 func (s *Store) SyncStates() ([]SyncState, error) {
 	rows, err := s.db.Query(
-		`SELECT resource_type, COALESCE(total_count, 0), last_synced_at FROM sync_state WHERE scope_environment = ? AND scope_account = ? ORDER BY resource_type`,
+		selectSyncState+` ORDER BY resource_type`,
 		s.scope.Environment, s.scope.Account,
 	)
 	if err != nil {
@@ -4308,8 +4395,8 @@ func (s *Store) SyncStates() ([]SyncState, error) {
 	defer rows.Close()
 	var states []SyncState
 	for rows.Next() {
-		var state SyncState
-		if err := rows.Scan(&state.ResourceType, &state.TotalCount, &state.LastSyncedAt); err != nil {
+		state, err := scanSyncState(rows)
+		if err != nil {
 			return nil, err
 		}
 		states = append(states, state)
