@@ -70,7 +70,7 @@ func runWizard(cmd *cobra.Command, args []string) error {
 	stdout := cmd.OutOrStdout()
 	errOut := unwrapStdioWriter(cmd.ErrOrStderr())
 
-	target, err := resolveWizardTarget(ctx, args, exec.LookPath, probeNodeVersion, isRegularFile)
+	target, err := resolveWizardTarget(ctx, args, exec.LookPath, probeNodeVersion, isRegularFile, ensureNPXPrefixDir)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, err)
 		return &cliError{code: 1, err: err}
@@ -135,17 +135,23 @@ func resolveWizardTarget(
 	lookPath func(string) (string, error),
 	nodeVersion func(context.Context, string) (string, error),
 	fileExists func(string) bool,
+	npxPrefixDir func() (string, error),
 ) (wizardTarget, error) {
 	if binPath, err := lookPath(wizardBinName); err == nil {
 		if isWindowsBatchShim(binPath) {
-			cliJS := filepath.Join(filepath.Dir(binPath), "node_modules", "@straddlecom", "wizard", "dist", "cli.js")
-			if fileExists(cliJS) {
-				if nodePath, nodeErr := lookPath("node"); nodeErr == nil {
+			if cliJS, ok := findWindowsWizardCLIJS(binPath, fileExists); ok {
+				if nodePath, ok := resolveShimNode(filepath.Dir(binPath), lookPath, fileExists); ok {
 					args := make([]string, 0, 1+len(userArgs))
 					args = append(args, cliJS)
 					args = append(args, userArgs...)
 					return wizardTarget{binary: nodePath, args: args}, nil
 				}
+			}
+			if badArg, unsafe := firstUnsafeWindowsBatchArg(userArgs); unsafe {
+				return wizardTarget{}, fmt.Errorf(
+					"straddle wizard resolved %s, a Windows batch shim whose JavaScript entry point could not be located; refusing to pass argument %q containing cmd.exe metacharacters through a batch file.\nReinstall @straddlecom/wizard with npm (npm install -g @straddlecom/wizard) or invoke node on dist/cli.js directly",
+					binPath, badArg,
+				)
 			}
 		}
 		return wizardTarget{
@@ -193,14 +199,21 @@ func resolveWizardTarget(
 		)
 	}
 
+	// Isolate npx from untrusted project .npmrc files (such as script-shell or
+	// registry overrides) and local node_modules while preserving Wizard's
+	// working directory (libnpmexec runs from process.cwd(), not --prefix).
+	prefixDir, err := npxPrefixDir()
+	if err != nil {
+		return wizardTarget{}, fmt.Errorf("straddle wizard could not prepare an isolated npm prefix directory: %w", err)
+	}
+
 	// On Windows, npm installs npx as a .cmd batch shim whose cmd.exe argument
 	// parser splits characters like '&' (for example C:\R&D). Launching the
 	// sibling npx-cli.js directly with node avoids cmd.exe completely.
 	if isWindowsBatchShim(npxPath) {
-		npxCLI := filepath.Join(filepath.Dir(npxPath), "node_modules", "npm", "bin", "npx-cli.js")
-		if fileExists(npxCLI) {
-			nodeArgs := make([]string, 0, 3+len(userArgs))
-			nodeArgs = append(nodeArgs, npxCLI, "--yes", wizardNPXPackage)
+		if npxCLI, ok := findWindowsNPXCLIJS(npxPath, fileExists); ok {
+			nodeArgs := make([]string, 0, 5+len(userArgs))
+			nodeArgs = append(nodeArgs, npxCLI, "--prefix", prefixDir, "--yes", wizardNPXPackage)
 			nodeArgs = append(nodeArgs, userArgs...)
 			return wizardTarget{
 				binary: nodePath,
@@ -209,25 +222,99 @@ func resolveWizardTarget(
 		}
 	}
 
-	npxArgs := make([]string, 0, 2+len(userArgs))
-	npxArgs = append(npxArgs, "--yes", wizardNPXPackage)
+	npxArgs := make([]string, 0, 4+len(userArgs))
+	npxArgs = append(npxArgs, "--prefix", prefixDir, "--yes", wizardNPXPackage)
 	npxArgs = append(npxArgs, userArgs...)
+	if isWindowsBatchShim(npxPath) {
+		if badArg, unsafe := firstUnsafeWindowsBatchArg(npxArgs); unsafe {
+			return wizardTarget{}, fmt.Errorf(
+				"straddle wizard resolved %s, a Windows batch shim whose npx-cli.js entry point could not be located; refusing to pass argument %q containing cmd.exe metacharacters through a batch file.\nReinstall Node.js %d.%d+ from https://nodejs.org or install the standalone CLI with: npm install -g @straddlecom/wizard",
+				npxPath, badArg, wizardMinNodeMajor, wizardMinNodeMinor,
+			)
+		}
+	}
 	return wizardTarget{
 		binary: npxPath,
 		args:   npxArgs,
 	}, nil
 }
 
+const windowsBatchMetaChars = "&|<>^%!()\"\r\n"
+
 func isWindowsBatchShim(path string) bool {
 	ext := filepath.Ext(path)
 	return strings.EqualFold(ext, ".cmd") || strings.EqualFold(ext, ".bat")
 }
 
-func isRegularFile(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
+func firstUnsafeWindowsBatchArg(args []string) (string, bool) {
+	for _, arg := range args {
+		if strings.ContainsAny(arg, windowsBatchMetaChars) {
+			return arg, true
+		}
+	}
+	return "", false
 }
 
+func findWindowsWizardCLIJS(binPath string, fileExists func(string) bool) (string, bool) {
+	shimDir := filepath.Dir(binPath)
+	candidates := []string{
+		filepath.Join(shimDir, "node_modules", "@straddlecom", "wizard", "dist", "cli.js"),
+		filepath.Join(filepath.Dir(shimDir), "@straddlecom", "wizard", "dist", "cli.js"),
+	}
+	for _, candidate := range candidates {
+		if fileExists(candidate) {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+func findWindowsNPXCLIJS(npxPath string, fileExists func(string) bool) (string, bool) {
+	shimDir := filepath.Dir(npxPath)
+	candidates := []string{
+		filepath.Join(shimDir, "node_modules", "npm", "bin", "npx-cli.js"),
+		filepath.Join(filepath.Dir(shimDir), "npm", "bin", "npx-cli.js"),
+	}
+	for _, candidate := range candidates {
+		if fileExists(candidate) {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+func resolveShimNode(shimDir string, lookPath func(string) (string, error), fileExists func(string) bool) (string, bool) {
+	sibling := filepath.Join(shimDir, "node.exe")
+	if fileExists(sibling) {
+		return sibling, true
+	}
+	nodePath, err := lookPath("node")
+	if err != nil {
+		return "", false
+	}
+	return nodePath, true
+}
+
+func ensureNPXPrefixDir() (string, error) {
+	if base, err := os.UserCacheDir(); err == nil && filepath.IsAbs(base) {
+		dir := filepath.Join(base, "straddle", "wizard-npx")
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			return dir, nil
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		dir := filepath.Join(home, ".cache", "straddle", "wizard-npx")
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			return dir, nil
+		}
+	}
+	return "", errors.New("could not create an isolated npm prefix directory under user cache or home")
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
 func probeNodeVersion(ctx context.Context, nodePath string) (string, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, nodeVersionProbeTimeout)
 	defer cancel()

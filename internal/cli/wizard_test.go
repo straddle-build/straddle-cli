@@ -16,6 +16,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/straddle-build/straddle-cli/internal/config"
+	"github.com/straddle-build/straddle-cli/internal/straddleacct"
 )
 
 func TestParseNodeVersion(t *testing.T) {
@@ -69,6 +72,8 @@ func TestResolveWizardTarget(t *testing.T) {
 		return &exec.Error{Name: name, Err: exec.ErrNotFound}
 	}
 	noFile := func(string) bool { return false }
+	testPrefix := "/var/cache/straddle/wizard-npx"
+	fixedPrefix := func() (string, error) { return testPrefix, nil }
 
 	t.Run("prefers local straddle-wizard without checking node or npx", func(t *testing.T) {
 		nodeChecked := false
@@ -86,6 +91,7 @@ func TestResolveWizardTarget(t *testing.T) {
 				return "", errors.New("should not be called")
 			},
 			noFile,
+			fixedPrefix,
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -102,10 +108,11 @@ func TestResolveWizardTarget(t *testing.T) {
 		}
 	})
 
-	t.Run("bypasses Windows .cmd shim for straddle-wizard via sibling cli.js", func(t *testing.T) {
+	t.Run("bypasses global Windows .cmd shim for straddle-wizard preferring sibling node.exe", func(t *testing.T) {
 		npmDir := t.TempDir()
 		cliJS := filepath.Join(npmDir, "node_modules", "@straddlecom", "wizard", "dist", "cli.js")
 		shim := filepath.Join(npmDir, "straddle-wizard.cmd")
+		siblingNode := filepath.Join(npmDir, "node.exe")
 		target, err := resolveWizardTarget(
 			context.Background(),
 			[]string{"--dir", `C:\R&D\app`},
@@ -114,19 +121,20 @@ func TestResolveWizardTarget(t *testing.T) {
 				case "straddle-wizard":
 					return shim, nil
 				case "node":
-					return filepath.Join(npmDir, "node.exe"), nil
+					return "/other/older/node.exe", nil
 				default:
 					return "", notFound(name)
 				}
 			},
 			func(context.Context, string) (string, error) { return "", errors.New("should not be called") },
-			func(path string) bool { return path == cliJS },
+			func(path string) bool { return path == cliJS || path == siblingNode },
+			fixedPrefix,
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if target.binary != filepath.Join(npmDir, "node.exe") {
-			t.Fatalf("binary = %q, want node.exe", target.binary)
+		if target.binary != siblingNode {
+			t.Fatalf("binary = %q, want %q", target.binary, siblingNode)
 		}
 		wantArgs := []string{cliJS, "--dir", `C:\R&D\app`}
 		if strings.Join(target.args, "\x00") != strings.Join(wantArgs, "\x00") {
@@ -134,7 +142,88 @@ func TestResolveWizardTarget(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back to npx when straddle-wizard absent and node >= 22.18", func(t *testing.T) {
+	t.Run("bypasses project-local Windows node_modules/.bin .cmd shim for straddle-wizard", func(t *testing.T) {
+		repoDir := t.TempDir()
+		binDir := filepath.Join(repoDir, "node_modules", ".bin")
+		cliJS := filepath.Join(repoDir, "node_modules", "@straddlecom", "wizard", "dist", "cli.js")
+		shim := filepath.Join(binDir, "straddle-wizard.cmd")
+		pathNode := filepath.Join(t.TempDir(), "node.exe")
+		target, err := resolveWizardTarget(
+			context.Background(),
+			[]string{"--dir", `C:\R&D\app`},
+			func(name string) (string, error) {
+				switch name {
+				case "straddle-wizard":
+					return shim, nil
+				case "node":
+					return pathNode, nil
+				default:
+					return "", notFound(name)
+				}
+			},
+			func(context.Context, string) (string, error) { return "", errors.New("should not be called") },
+			func(path string) bool { return path == cliJS },
+			fixedPrefix,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if target.binary != pathNode {
+			t.Fatalf("binary = %q, want %q", target.binary, pathNode)
+		}
+		wantArgs := []string{cliJS, "--dir", `C:\R&D\app`}
+		if strings.Join(target.args, "\x00") != strings.Join(wantArgs, "\x00") {
+			t.Fatalf("args = %q, want %q", target.args, wantArgs)
+		}
+	})
+
+	t.Run("rejects unsafe batch metacharacters on unresolved Windows .cmd shim", func(t *testing.T) {
+		shim := filepath.Join(t.TempDir(), "straddle-wizard.cmd")
+		_, err := resolveWizardTarget(
+			context.Background(),
+			[]string{"--dir", `C:\R&D\app`},
+			func(name string) (string, error) {
+				if name == "straddle-wizard" {
+					return shim, nil
+				}
+				return "", notFound(name)
+			},
+			func(context.Context, string) (string, error) { return "", errors.New("should not be called") },
+			noFile,
+			fixedPrefix,
+		)
+		if err == nil {
+			t.Fatal("expected error when passing cmd.exe metacharacters through unresolved .cmd shim")
+		}
+		if !strings.Contains(err.Error(), "cmd.exe metacharacters") || !strings.Contains(err.Error(), "R&D") {
+			t.Fatalf("unexpected error: %q", err.Error())
+		}
+	})
+
+	t.Run("allows safe arguments through unresolved Windows .cmd shim", func(t *testing.T) {
+		shim := filepath.Join(t.TempDir(), "straddle-wizard.cmd")
+		target, err := resolveWizardTarget(
+			context.Background(),
+			[]string{"resume", "--plain", "--dir", `C:\Projects\app`},
+			func(name string) (string, error) {
+				if name == "straddle-wizard" {
+					return shim, nil
+				}
+				return "", notFound(name)
+			},
+			func(context.Context, string) (string, error) { return "", errors.New("should not be called") },
+			noFile,
+			fixedPrefix,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if target.binary != shim {
+			t.Fatalf("binary = %q, want %q", target.binary, shim)
+		}
+	})
+
+	t.Run("falls back to isolated npx when straddle-wizard absent and node >= 22.18", func(t *testing.T) {
 		target, err := resolveWizardTarget(
 			context.Background(),
 			[]string{"ask", "--json", "--dir", "/tmp/app"},
@@ -152,6 +241,7 @@ func TestResolveWizardTarget(t *testing.T) {
 				return "v22.18.0", nil
 			},
 			noFile,
+			fixedPrefix,
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -159,13 +249,13 @@ func TestResolveWizardTarget(t *testing.T) {
 		if target.binary != "/usr/bin/npx" {
 			t.Fatalf("binary = %q, want /usr/bin/npx", target.binary)
 		}
-		wantArgs := []string{"--yes", "@straddlecom/wizard@latest", "ask", "--json", "--dir", "/tmp/app"}
+		wantArgs := []string{"--prefix", testPrefix, "--yes", "@straddlecom/wizard@latest", "ask", "--json", "--dir", "/tmp/app"}
 		if strings.Join(target.args, "\x00") != strings.Join(wantArgs, "\x00") {
 			t.Fatalf("args = %q, want %q", target.args, wantArgs)
 		}
 	})
 
-	t.Run("bypasses Windows npx.cmd shim via sibling npx-cli.js", func(t *testing.T) {
+	t.Run("bypasses Windows npx.cmd shim via sibling npx-cli.js with isolated prefix", func(t *testing.T) {
 		nodeDir := t.TempDir()
 		npxCLI := filepath.Join(nodeDir, "node_modules", "npm", "bin", "npx-cli.js")
 		npxShim := filepath.Join(nodeDir, "npx.cmd")
@@ -185,6 +275,7 @@ func TestResolveWizardTarget(t *testing.T) {
 			},
 			func(context.Context, string) (string, error) { return "v22.18.0", nil },
 			func(path string) bool { return path == npxCLI },
+			fixedPrefix,
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -192,9 +283,58 @@ func TestResolveWizardTarget(t *testing.T) {
 		if target.binary != nodeBin {
 			t.Fatalf("binary = %q, want %q", target.binary, nodeBin)
 		}
-		wantArgs := []string{npxCLI, "--yes", "@straddlecom/wizard@latest", "--dir", `C:\R&D\app`}
+		wantArgs := []string{npxCLI, "--prefix", testPrefix, "--yes", "@straddlecom/wizard@latest", "--dir", `C:\R&D\app`}
 		if strings.Join(target.args, "\x00") != strings.Join(wantArgs, "\x00") {
 			t.Fatalf("args = %q, want %q", target.args, wantArgs)
+		}
+	})
+
+	t.Run("rejects unsafe batch metacharacters on unresolved Windows npx.cmd shim", func(t *testing.T) {
+		npxShim := filepath.Join(t.TempDir(), "npx.cmd")
+		_, err := resolveWizardTarget(
+			context.Background(),
+			[]string{"--dir", `C:\R&D\app`},
+			func(name string) (string, error) {
+				switch name {
+				case "node":
+					return "/usr/bin/node", nil
+				case "npx":
+					return npxShim, nil
+				default:
+					return "", notFound(name)
+				}
+			},
+			func(context.Context, string) (string, error) { return "v22.18.0", nil },
+			noFile,
+			fixedPrefix,
+		)
+		if err == nil {
+			t.Fatal("expected error when passing cmd.exe metacharacters through unresolved npx.cmd")
+		}
+		if !strings.Contains(err.Error(), "cmd.exe metacharacters") {
+			t.Fatalf("unexpected error: %q", err.Error())
+		}
+	})
+
+	t.Run("errors when isolated npm prefix directory cannot be prepared", func(t *testing.T) {
+		_, err := resolveWizardTarget(
+			context.Background(),
+			nil,
+			func(name string) (string, error) {
+				if name == "node" || name == "npx" {
+					return "/usr/bin/" + name, nil
+				}
+				return "", notFound(name)
+			},
+			func(context.Context, string) (string, error) { return "v24.20.0", nil },
+			noFile,
+			func() (string, error) { return "", errors.New("read-only cache") },
+		)
+		if err == nil {
+			t.Fatal("expected error when isolated npm prefix directory fails")
+		}
+		if !strings.Contains(err.Error(), "isolated npm prefix") {
+			t.Fatalf("unexpected error: %q", err.Error())
 		}
 	})
 
@@ -205,6 +345,7 @@ func TestResolveWizardTarget(t *testing.T) {
 			func(name string) (string, error) { return "", notFound(name) },
 			func(context.Context, string) (string, error) { return "", nil },
 			noFile,
+			fixedPrefix,
 		)
 		if err == nil {
 			t.Fatal("expected error when node is missing")
@@ -228,6 +369,7 @@ func TestResolveWizardTarget(t *testing.T) {
 			},
 			func(context.Context, string) (string, error) { return "v22.17.9", nil },
 			noFile,
+			fixedPrefix,
 		)
 		if err == nil {
 			t.Fatal("expected error when node is older than 22.18")
@@ -251,6 +393,7 @@ func TestResolveWizardTarget(t *testing.T) {
 			},
 			func(context.Context, string) (string, error) { return "weird-node", nil },
 			noFile,
+			fixedPrefix,
 		)
 		if err == nil {
 			t.Fatal("expected error for unparseable node version")
@@ -272,6 +415,7 @@ func TestResolveWizardTarget(t *testing.T) {
 			},
 			func(context.Context, string) (string, error) { return "v24.20.0", nil },
 			noFile,
+			fixedPrefix,
 		)
 		if err == nil {
 			t.Fatal("expected error when npx is missing")
@@ -341,13 +485,14 @@ exit 99
 `)
 
 	home := t.TempDir()
-	configHome := filepath.Join(home, "config")
-	dataHome := filepath.Join(home, "data")
+	configHome := filepath.Join(home, ".config")
+	dataHome := filepath.Join(home, ".local", "share")
 	if err := os.MkdirAll(filepath.Join(configHome, "straddle"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Corrupted config/platform files must not interfere because wizard skips
-	// credential, profile, and account-scoping pre-run hooks.
+	// Corrupted config/platform files at the CLI's real $HOME/.config/straddle
+	// paths must not interfere because wizard skips credential, profile, and
+	// account-scoping pre-run hooks.
 	if err := os.WriteFile(filepath.Join(configHome, "straddle", "config.toml"), []byte("[[[ invalid toml"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -357,11 +502,21 @@ exit 99
 
 	t.Setenv("PATH", binDir)
 	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", configHome)
-	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("STRADDLE_CONFIG", "")
+	t.Setenv("STRADDLE_PLATFORM_CONFIG", "")
 	t.Setenv("STRADDLE_API_KEY", "")
 	t.Setenv("STRADDLE_WIZARD_COMMAND", "stale-override")
 
+	// Verify the corrupt fixtures sit at the actual paths read by config/store.
+	if _, err := config.Load(""); err == nil {
+		t.Fatal("expected corrupt config.toml fixture to fail config.Load")
+	}
+	if _, err := straddleacct.LoadContext(); err == nil {
+		t.Fatal("expected corrupt platform.toml fixture to fail straddleacct.LoadContext")
+	}
+	if got := defaultDBPath("straddle"); got != filepath.Join(dataHome, "straddle", "data.db") {
+		t.Fatalf("defaultDBPath = %q, want %q", got, filepath.Join(dataHome, "straddle", "data.db"))
+	}
 	tests := []struct {
 		name string
 		args []string
@@ -443,8 +598,16 @@ for arg in "$@"; do
 done
 `)
 
+	home := t.TempDir()
 	t.Setenv("PATH", binDir)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
 	t.Setenv("STRADDLE_API_KEY", "")
+
+	wantPrefix, err := ensureNPXPrefixDir()
+	if err != nil {
+		t.Fatalf("ensureNPXPrefixDir: %v", err)
+	}
 
 	root := RootCmd()
 	var stdout, stderr bytes.Buffer
@@ -458,6 +621,8 @@ done
 
 	wantOut := strings.Join([]string{
 		"CMD=straddle wizard",
+		"ARG=--prefix",
+		"ARG=" + wantPrefix,
 		"ARG=--yes",
 		"ARG=@straddlecom/wizard@latest",
 		"ARG=resume",
