@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -166,5 +167,49 @@ func TestWindowedSyncCannotCertifyMissingHistory(t *testing.T) {
 		if status != tc.status || reason != tc.reason {
 			t.Errorf("after %s: got %s %q", tc.before.Status, status, reason)
 		}
+	}
+}
+
+type interruptedSyncGetter struct {
+	duringFetch func()
+}
+
+func (g interruptedSyncGetter) Get(string, map[string]string) (json.RawMessage, error) {
+	g.duringFetch()
+	return nil, errors.New("interrupted")
+}
+
+func (interruptedSyncGetter) RateLimit() float64 { return 0 }
+
+func TestAnalyticsDuringInterruptedSync(t *testing.T) {
+	server, _ := newListAPI(t, map[string]string{"/v1/payments": `[{"id":"one"}]`})
+	isolateStoreScopeEnv(t, server.URL)
+	path := filepath.Join(t.TempDir(), "data.db")
+	analyticsOutput(t, path, "sync", "--resources", "payments")
+	db, err := store.Open(path, testStoreScope(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	provenance := func() map[string]any {
+		return decodeAPIEnvelope(t, analyticsOutput(t, path, "returns", "--agent"))["provenance"].(map[string]any)
+	}
+	before := provenance()["resources"].([]any)[0].(map[string]any)
+	var active map[string]any
+	getter := interruptedSyncGetter{duringFetch: func() { active = provenance() }}
+	res := syncResource(getter, db, "payments", "", false, 100, false, nil, io.Discard)
+	if res.Err == nil || active["complete"] != false {
+		t.Fatalf("fetch: %v, active: %v", res.Err, active)
+	}
+	resource := active["resources"].([]any)[0].(map[string]any)
+	if resource["reason"] != "in_progress" || resource["last_synced_at"] != before["last_synced_at"] || resource["total_count"] != float64(1) {
+		t.Fatalf("during fetch: %v", resource)
+	}
+	if provenance()["complete"] != false {
+		t.Fatal("interrupted sync reported complete")
+	}
+	analyticsOutput(t, path, "sync", "--resources", "payments", "--full")
+	if provenance()["complete"] != true {
+		t.Fatal("successful backfill did not clear interruption")
 	}
 }

@@ -523,6 +523,11 @@ func syncResource(c interface {
 	var consumedTotal int
 	anomalyEmitted := false
 
+	if db != nil {
+		if err := db.RecordSyncFailure(resource, store.SyncStatusIncomplete, "in_progress", ""); err != nil {
+			return syncResult{Resource: resource, Err: fmt.Errorf("marking sync in progress: %w", err), Duration: time.Since(started)}
+		}
+	}
 	for {
 		params := map[string]string{}
 
@@ -1348,6 +1353,16 @@ func syncDependentResource(c interface {
 	var depConsumedTotal int
 	depAnomalyEmitted := false
 
+	var previous store.SyncState
+	if depSinceTS != "" {
+		previous, err = db.GetSyncStateRecord(dep.Name)
+		if err != nil {
+			return syncResult{Resource: dep.Name, Err: err, Duration: time.Since(started)}
+		}
+	}
+	if err := db.RecordSyncFailure(dep.Name, store.SyncStatusIncomplete, "in_progress", ""); err != nil {
+		return syncResult{Resource: dep.Name, Err: fmt.Errorf("marking sync in progress: %w", err), Duration: time.Since(started)}
+	}
 	for idx, parentID := range parentIDs {
 		// Build child endpoint path by replacing the param placeholder
 		path := strings.Replace(dep.PathTemplate, "{"+dep.ParentIDParam+"}", parentID, 1)
@@ -1592,10 +1607,6 @@ func syncDependentResource(c interface {
 	case depExtractFailureTotal > 0 || depConsumedTotal > 0 && totalCount == 0:
 		reason = "id_extraction_failed"
 	case depSinceTS != "":
-		previous, err := db.GetSyncStateRecord(dep.Name)
-		if err != nil {
-			return syncResult{Resource: dep.Name, Count: totalCount, Err: err, Duration: time.Since(started)}
-		}
 		status, reason = windowedSyncOutcome(previous)
 	default:
 		status = store.SyncStatusComplete
