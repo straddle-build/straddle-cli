@@ -967,6 +967,8 @@ command straddle webhook fire
 command straddle which
   --help type=bool default="false" usage="help for which"
   --limit type=int default="3" usage="Maximum number of matches to return"
+command straddle wizard
+  --help type=bool default="false" usage="help for wizard"
 command straddle workflow
   --help type=bool default="false" usage="help for workflow"
 command straddle workflow archive

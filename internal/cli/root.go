@@ -358,6 +358,7 @@ See README.md or the bundled SKILL.md for recipes.`,
 	rootCmd.AddCommand(newSetupCmd(flags))
 	rootCmd.AddCommand(newUseAccountCmd(flags))
 	rootCmd.AddCommand(newVersionCliCmd())
+	rootCmd.AddCommand(newWizardCmd())
 	installGeneratedEndpoints(rootCmd, flags)
 
 	return rootCmd
