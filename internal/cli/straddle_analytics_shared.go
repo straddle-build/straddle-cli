@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"time"
 
@@ -118,6 +119,135 @@ func openStraddleStore(cmd *cobra.Command, dbPath string) (*store.Store, error) 
 		return nil, fmt.Errorf("opening local database: %w\nRun 'straddle sync' first.", err)
 	}
 	return db, nil
+}
+
+type analyticsScope struct {
+	Profile         *string `json:"profile"`
+	Environment     *string `json:"environment"`
+	IntegrationType *string `json:"integration_type"`
+	ActingAccount   *string `json:"acting_account"`
+}
+
+type analyticsResourceSync struct {
+	Resource     string           `json:"resource"`
+	LastSyncedAt *string          `json:"last_synced_at"`
+	Status       store.SyncStatus `json:"status"`
+	Complete     bool             `json:"complete"`
+	TotalCount   int              `json:"total_count"`
+	Reason       string           `json:"reason,omitempty"`
+	Detail       string           `json:"detail,omitempty"`
+}
+
+type analyticsProvenance struct {
+	Source              string                  `json:"source"`
+	Scope               analyticsScope          `json:"scope"`
+	Complete            bool                    `json:"complete"`
+	IncompleteReasons   []string                `json:"incomplete_reasons,omitempty"`
+	Resources           []analyticsResourceSync `json:"resources"`
+	DependentErrors     []analyticsResourceSync `json:"dependent_errors,omitempty"`
+	HiddenLegacyRecords int                     `json:"hidden_legacy_records,omitempty"`
+	Warnings            []string                `json:"warnings,omitempty"`
+}
+
+func loadAnalyticsProvenance(cmd *cobra.Command, flags *rootFlags, db *store.Store, resources ...string) (analyticsProvenance, error) {
+	var p analyticsProvenance
+	platform, err := platformContext(cmd.Context())
+	if err != nil {
+		return p, err
+	}
+	scope := db.Scope()
+	p.Source = "local"
+	p.Scope.Environment = &scope.Environment
+	if flags.profileName != "" {
+		p.Scope.Profile = &flags.profileName
+	}
+	if platform.IntegrationType != "" {
+		p.Scope.IntegrationType = &platform.IntegrationType
+	}
+	if scope.Account != "" {
+		p.Scope.ActingAccount = &scope.Account
+	}
+	p.HiddenLegacyRecords, err = db.HiddenLegacyCount()
+	if err != nil {
+		return p, fmt.Errorf("counting hidden legacy records: %w", err)
+	}
+	if p.HiddenLegacyRecords > 0 {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("Excluded %d hidden legacy records from before account scoping.", p.HiddenLegacyRecords))
+	}
+	states, err := db.SyncStates()
+	if err != nil {
+		return p, fmt.Errorf("reading sync history: %w", err)
+	}
+	byName := make(map[string]store.SyncState, len(states))
+	for _, state := range states {
+		if state.ResourceType == "funding-events" {
+			state.ResourceType = "funding_events"
+		}
+		old, ok := byName[state.ResourceType]
+		if !ok || state.LastSyncedAt.Time.After(old.LastSyncedAt.Time) ||
+			state.LastSyncedAt.Time.Equal(old.LastSyncedAt.Time) && old.Status == store.SyncStatusComplete {
+			byName[state.ResourceType] = state
+		}
+	}
+	for _, name := range resources {
+		state, ok := byName[name]
+		if !ok {
+			state = store.SyncState{ResourceType: name, Status: store.SyncStatusNeverSynced, Reason: "never_synced"}
+		}
+		p.Resources = append(p.Resources, p.resourceSync(state))
+	}
+	for _, dep := range dependentResourceDefs() {
+		if state, ok := byName[dep.Name]; ok && state.Status != store.SyncStatusComplete {
+			p.DependentErrors = append(p.DependentErrors, p.resourceSync(state))
+		}
+	}
+	p.Complete = len(p.IncompleteReasons) == 0
+	return p, nil
+}
+
+func (p *analyticsProvenance) resourceSync(state store.SyncState) analyticsResourceSync {
+	r := analyticsResourceSync{Resource: state.ResourceType, Status: state.Status, Complete: state.Status == store.SyncStatusComplete,
+		TotalCount: state.TotalCount, Reason: state.Reason, Detail: state.ErrorDetail}
+	if state.LastSyncedAt.Valid {
+		stamp := state.LastSyncedAt.Time.UTC().Format(time.RFC3339)
+		r.LastSyncedAt = &stamp
+	}
+	if !r.Complete {
+		reason := string(r.Status)
+		if r.Reason != "" {
+			reason = r.Reason
+		}
+		p.IncompleteReasons = append(p.IncompleteReasons, r.Resource+": "+reason)
+		if r.Status == store.SyncStatusNeverSynced {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("No sync recorded for %s.", r.Resource))
+		} else {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s sync: %s (%s).", r.Resource, r.Status, reason))
+		}
+	}
+	return r
+}
+
+func (p analyticsProvenance) print(w io.Writer) {
+	value := func(s *string) string {
+		if s == nil {
+			return "none"
+		}
+		return *s
+	}
+	fmt.Fprintf(w, "Local scope: profile=%s environment=%s integration_type=%s acting_account=%s\n",
+		value(p.Scope.Profile), value(p.Scope.Environment), value(p.Scope.IntegrationType), value(p.Scope.ActingAccount))
+	for _, rows := range [][]analyticsResourceSync{p.Resources, p.DependentErrors} {
+		for _, r := range rows {
+			fmt.Fprintf(w, "  %s status=%s last_synced_at=%s\n", r.Resource, r.Status, value(r.LastSyncedAt))
+		}
+	}
+	if !p.Complete {
+		fmt.Fprintln(w, "WARNING: Incomplete sync. These are partial totals. Run 'straddle sync --full --max-pages 0' to refresh all pages.")
+	}
+	for _, warning := range p.Warnings {
+		fmt.Fprintln(w, "Warning:", warning)
+	}
+	fmt.Fprintln(w)
 }
 
 // straddleScanJSON streams the id and data of every row in a typed table

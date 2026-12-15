@@ -22,12 +22,13 @@ type cashflowBucket struct {
 }
 
 type cashflowResult struct {
-	WindowDays  int              `json:"window_days"`
-	Granularity string           `json:"granularity"`
-	TotalIn     int64            `json:"total_in"`
-	TotalOut    int64            `json:"total_out"`
-	Net         int64            `json:"net"`
-	Buckets     []cashflowBucket `json:"buckets"`
+	WindowDays  int                 `json:"window_days"`
+	Granularity string              `json:"granularity"`
+	TotalIn     int64               `json:"total_in"`
+	TotalOut    int64               `json:"total_out"`
+	Net         int64               `json:"net"`
+	Buckets     []cashflowBucket    `json:"buckets"`
+	Provenance  analyticsProvenance `json:"provenance"`
 }
 
 func newCashflowCmd(flags *rootFlags) *cobra.Command {
@@ -124,15 +125,21 @@ func newCashflowCmd(flags *rootFlags) *cobra.Command {
 				totalIn += b.ChargeIn
 				totalOut += b.PayoutOut
 			}
+			prov, err := loadAnalyticsProvenance(cmd, flags, db, "payments")
+			if err != nil {
+				return err
+			}
 			result := cashflowResult{
 				WindowDays: days, Granularity: granularity,
 				TotalIn: totalIn, TotalOut: totalOut, Net: totalIn - totalOut,
-				Buckets: buckets,
+				Buckets:    buckets,
+				Provenance: prov,
 			}
 			if straddleWantsJSON(cmd, flags) {
 				return flags.printJSON(cmd, result)
 			}
 			w := cmd.OutOrStdout()
+			prov.print(w)
 			fmt.Fprintf(w, "%-12s %8s %14s %8s %14s %14s\n", "DATE", "CHARGES", "IN", "PAYOUTS", "OUT", "NET")
 			for _, b := range buckets {
 				fmt.Fprintf(w, "%-12s %8d %14s %8d %14s %14s\n", b.Date, b.ChargeCount, dollars(b.ChargeIn), b.PayoutCount, dollars(b.PayoutOut), dollars(b.Net))

@@ -29,6 +29,8 @@ func depTestServer(t *testing.T, accountsJSON string, depResp func(parentID stri
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/v1/payments":
+			_, _ = io.WriteString(w, `[]`)
 		case r.URL.Path == "/v1/accounts":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(accountsJSON))
