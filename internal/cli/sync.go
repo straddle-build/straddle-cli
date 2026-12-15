@@ -474,23 +474,19 @@ func syncResource(c interface {
 
 	var totalCount int
 
-	// Resume cursor from sync_state (unless --full cleared it)
-	var existingCursor string
-	var lastSynced time.Time
+	var existingState store.SyncState
 	if db != nil {
-		existingCursor, lastSynced, _, err = db.GetSyncState(resource)
+		existingState, err = db.GetSyncStateRecord(resource)
 		if err != nil {
 			return syncResult{Resource: resource, Err: err, Duration: time.Since(started)}
 		}
 	}
 
-	// Determine the since param value:
-	// 1. Explicit --since flag takes priority
-	// 2. Otherwise use last_synced_at from sync_state for incremental sync
+	// A partial checkpoint is not a lower bound for historical coverage.
 	sinceParam := syncResourceSinceParam(resource)
 	effectiveSince := sinceTS
-	if effectiveSince == "" && !lastSynced.IsZero() && !full {
-		effectiveSince = lastSynced.Format(time.RFC3339)
+	if effectiveSince == "" && !full && existingState.Status == store.SyncStatusComplete && existingState.LastSyncedAt.Valid {
+		effectiveSince = existingState.LastSyncedAt.Time.Format(time.RFC3339)
 	}
 	// Resources whose list endpoint declares no temporal-filter parameter
 	// fall back to plain pagination — sending a synthetic since=... would
@@ -506,7 +502,10 @@ func syncResource(c interface {
 		effectiveSince = ""
 	}
 
-	cursor := existingCursor
+	cursor := ""
+	if !full && effectiveSince == "" && (existingState.Reason == "resumable_cursor" || existingState.Reason == "max_pages_cap_hit") {
+		cursor = existingState.LastCursor
+	}
 	pageSize := determinePaginationDefaults()
 
 	var progressCount int64
@@ -740,14 +739,22 @@ func syncResource(c interface {
 			}
 		}
 
-		// Save cursor after each page for resumability
-		warnSyncState(resource, db.SaveSyncState(resource, nextCursor, totalCount))
+		if effectiveSince == "" && extractFailureTotal == 0 {
+			warnSyncState(resource, db.SaveSyncState(resource, nextCursor, totalCount))
+		} else {
+			warnSyncState(resource, db.SaveSyncResult(resource, "", totalCount, store.SyncStatusIncomplete, "in_progress", ""))
+		}
 
 		cursor = nextCursor
 	}
 
 	if status == store.SyncStatusComplete && (extractFailureTotal > 0 || consumedTotal > 0 && totalCount == 0) {
 		status, reason = store.SyncStatusIncomplete, "id_extraction_failed"
+	} else if status == store.SyncStatusComplete && effectiveSince != "" {
+		status, reason = windowedSyncOutcome(existingState)
+	}
+	if effectiveSince != "" || extractFailureTotal > 0 {
+		stopCursor = ""
 	}
 	warnSyncState(resource, db.SaveSyncResult(resource, stopCursor, totalCount, status, reason, ""))
 
@@ -1584,11 +1591,24 @@ func syncDependentResource(c interface {
 		reason = "missing_next_cursor"
 	case depExtractFailureTotal > 0 || depConsumedTotal > 0 && totalCount == 0:
 		reason = "id_extraction_failed"
+	case depSinceTS != "":
+		previous, err := db.GetSyncStateRecord(dep.Name)
+		if err != nil {
+			return syncResult{Resource: dep.Name, Count: totalCount, Err: err, Duration: time.Since(started)}
+		}
+		status, reason = windowedSyncOutcome(previous)
 	default:
 		status = store.SyncStatusComplete
 	}
 	warnSyncState(dep.Name, db.SaveSyncResult(dep.Name, "", totalCount, status, reason, detail))
 	return syncResult{Resource: dep.Name, Count: totalCount, Duration: time.Since(started)}
+}
+
+func windowedSyncOutcome(previous store.SyncState) (store.SyncStatus, string) {
+	if previous.Status == store.SyncStatusNeverSynced {
+		return store.SyncStatusIncomplete, "windowed_sync"
+	}
+	return previous.Status, previous.Reason
 }
 
 // resourceIDFieldOverrides projects per-resource IDField (set by the profiler

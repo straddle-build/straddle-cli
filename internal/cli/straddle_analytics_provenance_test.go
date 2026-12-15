@@ -131,6 +131,19 @@ func TestAnalyticsProfileFundingAndLegacy(t *testing.T) {
 	if p["complete"] != false || p["hidden_legacy_records"] != float64(1) || p["resources"].([]any)[1].(map[string]any)["reason"] != "legacy_sync_state_unknown" {
 		t.Fatalf("alias tie: %v", p)
 	}
+	for _, failed := range []string{"funding-events", "funding_events"} {
+		if _, err := raw.Exec(`UPDATE sync_state SET last_synced_at = CURRENT_TIMESTAMP, sync_status = 'complete'
+			WHERE resource_type IN ('funding-events','funding_events');
+			UPDATE sync_state SET last_synced_at = NULL, sync_status = 'error', status_reason = 'fetch_error'
+			WHERE resource_type = ?`, failed); err != nil {
+			t.Fatal(err)
+		}
+		p = decodeAPIEnvelope(t, analyticsOutput(t, path, "reconcile", "--profile", "report", "--agent"))["provenance"].(map[string]any)
+		resource := p["resources"].([]any)[1].(map[string]any)
+		if p["complete"] != false || resource["status"] != "error" || resource["last_synced_at"] != nil {
+			t.Fatalf("lost %s failure: %v", failed, p)
+		}
+	}
 }
 
 func TestAnalyticsDependentScopeAndRecovery(t *testing.T) {

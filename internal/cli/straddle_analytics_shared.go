@@ -184,8 +184,8 @@ func loadAnalyticsProvenance(cmd *cobra.Command, flags *rootFlags, db *store.Sto
 			state.ResourceType = "funding_events"
 		}
 		old, ok := byName[state.ResourceType]
-		if !ok || state.LastSyncedAt.Time.After(old.LastSyncedAt.Time) ||
-			state.LastSyncedAt.Time.Equal(old.LastSyncedAt.Time) && old.Status == store.SyncStatusComplete {
+		// A failed first attempt has no timestamp to compare with the other alias.
+		if !ok || preferSyncState(state, old) {
 			byName[state.ResourceType] = state
 		}
 	}
@@ -203,6 +203,14 @@ func loadAnalyticsProvenance(cmd *cobra.Command, flags *rootFlags, db *store.Sto
 	}
 	p.Complete = len(p.IncompleteReasons) == 0
 	return p, nil
+}
+
+func preferSyncState(candidate, previous store.SyncState) bool {
+	a, b := candidate.LastSyncedAt, previous.LastSyncedAt
+	if a.Valid && b.Valid && !a.Time.Equal(b.Time) {
+		return a.Time.After(b.Time)
+	}
+	return previous.Status == store.SyncStatusComplete && candidate.Status != store.SyncStatusComplete
 }
 
 func (p *analyticsProvenance) resourceSync(state store.SyncState) analyticsResourceSync {

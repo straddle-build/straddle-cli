@@ -107,3 +107,64 @@ func TestSyncDryRunNoDatabase(t *testing.T) {
 		t.Fatalf("sync: %v; database: %v", res.err, err)
 	}
 }
+
+func TestSyncRestartsUntrustedCheckpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		status                   store.SyncStatus
+		reason, cursor, wantPage string
+	}{
+		{"legacy", "", "", "", ""},
+		{"latest", "capped", "latest_only_cap_hit", "", ""},
+		{"capped page", "capped", "max_pages_cap_hit", "2", "2"},
+		{"checkpoint", "incomplete", "resumable_cursor", "3", "3"},
+		{"stuck", "incomplete", "stuck_pagination", "2", ""},
+		{"missing", "incomplete", "missing_next_cursor", "2", ""},
+		{"failed", "error", "fetch_error", "2", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if page := r.URL.Query().Get("page_number"); page != tc.wantPage {
+					t.Errorf("page = %q, want %q", page, tc.wantPage)
+				}
+				_, _ = io.WriteString(w, `[{"id":"backfilled"}]`)
+			}))
+			defer server.Close()
+			path := filepath.Join(t.TempDir(), "data.db")
+			db, err := store.Open(path, store.Scope{Environment: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.SaveSyncResult("payments", tc.cursor, 1, tc.status, tc.reason, ""); err != nil {
+				t.Fatal(err)
+			}
+			res := runSyncCommand(t, path, server.URL, "--resources", "payments")
+			if res.err != nil || strings.Contains(string(res.stdout), "resource_not_incremental") {
+				t.Fatalf("unexpected incremental sync: %s %v", res.stdout, res.err)
+			}
+			state, err := db.GetSyncStateRecord("payments")
+			if err != nil || state.Status != "complete" || state.TotalCount != 1 || state.LastCursor != "" {
+				t.Fatalf("backfill: %+v %v", state, err)
+			}
+		})
+	}
+}
+
+func TestWindowedSyncCannotCertifyMissingHistory(t *testing.T) {
+	for _, tc := range []struct {
+		before store.SyncState
+		status store.SyncStatus
+		reason string
+	}{
+		{store.SyncState{Status: "unknown", Reason: "legacy_sync_state_unknown"}, "unknown", "legacy_sync_state_unknown"},
+		{store.SyncState{Status: "capped", Reason: "max_pages_cap_hit"}, "capped", "max_pages_cap_hit"},
+		{store.SyncState{Status: "never_synced"}, "incomplete", "windowed_sync"},
+		{store.SyncState{Status: "complete"}, "complete", ""},
+	} {
+		status, reason := windowedSyncOutcome(tc.before)
+		if status != tc.status || reason != tc.reason {
+			t.Errorf("after %s: got %s %q", tc.before.Status, status, reason)
+		}
+	}
+}
