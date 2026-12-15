@@ -73,6 +73,9 @@ func TestSyncDependentAllParentsHardErrorFails(t *testing.T) {
 	seedAccountsSync(t, dbPath, server.URL)
 
 	res := runSyncCommand(t, dbPath, server.URL, "--resources", "capability_requests")
+	if state := readCheckpoint(t, dbPath, server.URL, "capability_requests"); state.Status != "error" || state.Reason != "dependent_parent_errors" || state.LastSyncedAt.Valid {
+		t.Errorf("hard failure = %+v", state)
+	}
 
 	if res.exitCode == 0 {
 		t.Errorf("exitCode = 0, want non-zero: every selected resource's parent call failed (all-resource failure must exit non-zero)\nstdout: %s\nstderr: %s", res.stdout, res.stderr)
@@ -114,6 +117,9 @@ func TestSyncDependentAllParentsAccessDeniedStaysWarn(t *testing.T) {
 	seedAccountsSync(t, dbPath, server.URL)
 
 	res := runSyncCommand(t, dbPath, server.URL, "--resources", "capability_requests")
+	if state := readCheckpoint(t, dbPath, server.URL, "capability_requests"); state.Status != "denied" || state.Reason != "dependent_parent_denials" || state.LastSyncedAt.Valid {
+		t.Errorf("denial = %+v", state)
+	}
 
 	if res.exitCode == 0 {
 		t.Errorf("exitCode = 0, want non-zero: all-warned dependent must exit non-zero\nstdout: %s\nstderr: %s", res.stdout, res.stderr)
@@ -199,6 +205,9 @@ func TestSyncDependentPartialHardErrorStaysSuccess(t *testing.T) {
 	seedAccountsSync(t, dbPath, server.URL)
 
 	res := runSyncCommand(t, dbPath, server.URL, "--resources", "capability_requests")
+	if state := readCheckpoint(t, dbPath, server.URL, "capability_requests"); state.Status != "incomplete" || state.Reason != "dependent_parent_errors" || !state.LastSyncedAt.Valid {
+		t.Errorf("partial failure = %+v", state)
+	}
 
 	if res.exitCode != 0 {
 		t.Errorf("exitCode = %d, want 0: a partial hard error (one parent succeeded) must not fail the dependent\nstdout: %s\nstderr: %s", res.exitCode, res.stdout, res.stderr)

@@ -47,6 +47,12 @@ type syncResult struct {
 	Duration time.Duration
 }
 
+func warnSyncState(resource string, err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "\nwarning: failed to save sync state for %s: %v\n", resource, err)
+	}
+}
+
 func newSyncCmd(flags *rootFlags) *cobra.Command {
 	var resources []string
 	var full bool
@@ -164,11 +170,6 @@ Resource scoping:
 			if err != nil {
 				return err
 			}
-			db, err := store.OpenWithContext(cmd.Context(), dbPath, scope)
-			if err != nil {
-				return fmt.Errorf("opening local database: %w", err)
-			}
-			defer db.Close()
 			// Snapshot before defaults expand, so an empty user filter stays empty
 			// and dependents inherit "sync everything" instead of the default list.
 			parentFilter := append([]string(nil), resources...)
@@ -187,42 +188,12 @@ Resource scoping:
 				return usageErr(err)
 			}
 
-			// --full: clear all sync cursors before starting
-			if full {
-				for _, resource := range resources {
-					_ = db.SaveSyncState(resource, "", 0)
-				}
-			}
-
-			// --latest-only narrows to the first page of each resource
-			// ignoring the historical resume cursor. We cap maxPages at 1
-			// here rather than re-interpreting it downstream so the rest
-			// of the sync loop stays oblivious. Mutually-useful with
-			// --since: if the user set --since, that threshold still wins
-			// and we don't short-circuit historical context they asked for.
-			if latestOnly {
-				if since == "" {
-					maxPages = 1
-					// Clear the cursor so we start from the head each time;
-					// the goal of --latest-only is "refresh the top" not
-					// "resume from wherever I left off".
-					for _, resource := range resources {
-						existing, _, _, _ := db.GetSyncState(resource)
-						if existing != "" {
-							_ = db.SaveSyncState(resource, "", 0)
-						}
-					}
-				} else if humanFriendly {
-					fmt.Fprintln(os.Stderr, "warning: --latest-only ignored because --since is set; --since takes precedence")
-				}
-			}
-			// effectiveLatestOnly drives the max_pages_cap_hit suppression
-			// below. It must reflect whether --latest-only is actually the
-			// cap source — i.e., only when --since is empty. If --since wins
-			// (block above), --latest-only is a no-op for maxPages and any
-			// cap hit reflects the default --max-pages 100 limit, which is
-			// a real anomaly worth surfacing.
 			effectiveLatestOnly := latestOnly && since == ""
+			if effectiveLatestOnly {
+				maxPages = 1
+			} else if latestOnly && humanFriendly {
+				fmt.Fprintln(os.Stderr, "warning: --latest-only ignored because --since is set; --since takes precedence")
+			}
 
 			// Resolve --since into an RFC3339 timestamp
 			sinceTS := ""
@@ -232,6 +203,22 @@ Resource scoping:
 					return fmt.Errorf("invalid --since value %q: %w", since, err)
 				}
 				sinceTS = ts.Format(time.RFC3339)
+			}
+
+			var db *store.Store
+			if !c.DryRun {
+				db, err = store.OpenWithContext(cmd.Context(), dbPath, scope)
+				if err != nil {
+					return fmt.Errorf("opening local database: %w", err)
+				}
+				defer db.Close()
+				if full || effectiveLatestOnly {
+					for _, resource := range resources {
+						if err := db.ClearSyncCursor(resource); err != nil {
+							return fmt.Errorf("resetting %s cursor: %w", resource, err)
+						}
+					}
+				}
 			}
 
 			// Worker pool: produce resources, N workers consume
@@ -453,6 +440,9 @@ func syncResource(c interface {
 		return endpointTemplateVarSet[token[1:len(token)-1]]
 	})
 	if len(missingKeys) > 0 {
+		if db != nil {
+			warnSyncState(resource, db.RecordSyncFailure(resource, store.SyncStatusIncomplete, "unresolved_path_keys", strings.Join(missingKeys, ", ")))
+		}
 		if !humanFriendly {
 			payload := struct {
 				Event    string   `json:"event"`
@@ -485,7 +475,14 @@ func syncResource(c interface {
 	var totalCount int
 
 	// Resume cursor from sync_state (unless --full cleared it)
-	existingCursor, lastSynced, _, _ := db.GetSyncState(resource)
+	var existingCursor string
+	var lastSynced time.Time
+	if db != nil {
+		existingCursor, lastSynced, _, err = db.GetSyncState(resource)
+		if err != nil {
+			return syncResult{Resource: resource, Err: err, Duration: time.Since(started)}
+		}
+	}
 
 	// Determine the since param value:
 	// 1. Explicit --since flag takes priority
@@ -514,7 +511,7 @@ func syncResource(c interface {
 
 	var progressCount int64
 	pagesFetched := 0
-	lastNextCursor := ""
+	status, reason, stopCursor := store.SyncStatusComplete, "", ""
 	// extractFailureTotal accumulates per-item primary-key extraction
 	// misses across pages within this resource sync. Resource-level
 	// concurrency is 1 (one goroutine per resource via the work channel)
@@ -550,10 +547,16 @@ func syncResource(c interface {
 		data, err := c.Get(path, params)
 		if err != nil {
 			if w, ok := isSyncAccessWarning(err); ok {
+				if db != nil {
+					warnSyncState(resource, db.RecordSyncFailure(resource, store.SyncStatusDenied, w.Reason, w.Message))
+				}
 				if !humanFriendly {
 					fmt.Fprintln(out, syncWarningJSON(resource, "", w))
 				}
 				return syncResult{Resource: resource, Count: totalCount, Warn: fmt.Errorf("skipped %s: %s", resource, w.Reason), Duration: time.Since(started)}
+			}
+			if db != nil {
+				warnSyncState(resource, db.RecordSyncFailure(resource, store.SyncStatusError, "fetch_error", err.Error()))
 			}
 			if !humanFriendly {
 				fmt.Fprintln(out, syncErrorJSON(resource, "", err))
@@ -584,7 +587,7 @@ func syncResource(c interface {
 		// 1 even though more pages exist (the original symptom in #1296).
 		// Guard on cursorType, not cursorParam name, so all canonical
 		// spellings (page / page_number / pageNumber / page[number]) work.
-		if pageSize.cursorType == "page" && nextCursor == "" && len(items) >= pageSize.limit {
+		if pageSize.cursorType == "page" && !hasMore && len(items) >= pageSize.limit {
 			currentPage, _ := strconv.Atoi(cursor)
 			if currentPage < 1 {
 				currentPage = 1
@@ -595,10 +598,14 @@ func syncResource(c interface {
 
 		if len(items) == 0 {
 			if isEmptyPageResponse(data) {
+				if hasMore {
+					status, reason, stopCursor = store.SyncStatusIncomplete, "missing_next_cursor", cursor
+				}
 				break
 			}
 			// Single object response - try to store as-is
 			if err := upsertSingleObject(db, resource, data); err != nil {
+				warnSyncState(resource, db.RecordSyncFailure(resource, store.SyncStatusError, "upsert_error", err.Error()))
 				if !humanFriendly {
 					fmt.Fprintln(out, syncErrorJSON(resource, "", err))
 				}
@@ -621,6 +628,7 @@ func syncResource(c interface {
 		// probe when extraction succeeded but rows still didn't land.
 		stored, extractFailures, err := db.UpsertBatch(resource, items)
 		if err != nil {
+			warnSyncState(resource, db.RecordSyncFailure(resource, store.SyncStatusError, "upsert_error", err.Error()))
 			if !humanFriendly {
 				fmt.Fprintln(out, syncErrorJSON(resource, "", err))
 			}
@@ -683,11 +691,14 @@ func syncResource(c interface {
 		// sync_error output in the same stream.
 		if maxPages > 0 && pagesFetched >= maxPages {
 			if !latestOnly {
+				status, reason, stopCursor = store.SyncStatusCapped, "max_pages_cap_hit", nextCursor
 				if humanFriendly {
 					fmt.Fprintf(os.Stderr, "\n  %s: reached --max-pages limit (%d pages, %d items)\n", resource, maxPages, totalCount)
 				} else {
 					fmt.Fprintf(out, `{"event":"sync_warning","resource":"%s","reason":"max_pages_cap_hit","message":"reached --max-pages cap of %d; data may be truncated. Re-run with --max-pages 0 (unlimited) or higher to verify."}`+"\n", resource, maxPages)
 				}
+			} else if resourceSupportsPagination(resource) && (hasMore || len(items) >= pageSize.limit) {
+				status, reason = store.SyncStatusCapped, "latest_only_cap_hit"
 			}
 			break
 		}
@@ -698,7 +709,8 @@ func syncResource(c interface {
 		// guard so cap-hit takes precedence; checked BEFORE the natural-end
 		// check below because the natural-end check would not catch a sticky
 		// non-empty cursor on its own.
-		if nextCursor != "" && nextCursor == lastNextCursor {
+		if nextCursor != "" && nextCursor == cursor {
+			status, reason, stopCursor = store.SyncStatusIncomplete, "stuck_pagination", nextCursor
 			if humanFriendly {
 				fmt.Fprintf(os.Stderr, "\n  %s: API returned the same next cursor across two pages; aborting to prevent budget waste.\n", resource)
 			} else {
@@ -706,13 +718,12 @@ func syncResource(c interface {
 			}
 			break
 		}
-		lastNextCursor = nextCursor
 
 		// Determine if there are more pages.
 		if !resourceSupportsPagination(resource) {
 			break
 		}
-		if !hasMore || len(items) < pageSize.limit {
+		if !hasMore {
 			break
 		}
 		if nextCursor == "" {
@@ -724,21 +735,21 @@ func syncResource(c interface {
 			} else {
 				// A cursor-based API reporting has_more without a next cursor
 				// cannot advance safely; stop instead of looping silently.
+				status, reason, stopCursor = store.SyncStatusIncomplete, "missing_next_cursor", cursor
 				break
 			}
 		}
 
 		// Save cursor after each page for resumability
-		if err := db.SaveSyncState(resource, nextCursor, totalCount); err != nil {
-			// Non-fatal: log and continue
-			fmt.Fprintf(os.Stderr, "\nwarning: failed to save sync state for %s: %v\n", resource, err)
-		}
+		warnSyncState(resource, db.SaveSyncState(resource, nextCursor, totalCount))
 
 		cursor = nextCursor
 	}
 
-	// Final sync state: clear cursor (sync is complete), update count
-	_ = db.SaveSyncState(resource, "", totalCount)
+	if status == store.SyncStatusComplete && (extractFailureTotal > 0 || consumedTotal > 0 && totalCount == 0) {
+		status, reason = store.SyncStatusIncomplete, "id_extraction_failed"
+	}
+	warnSyncState(resource, db.SaveSyncResult(resource, stopCursor, totalCount, status, reason, ""))
 
 	// F4b symptom probe: if items were consumed and successfully
 	// extracted (extractFailures < consumed) but nothing landed in
@@ -863,7 +874,8 @@ func extractPageItems(data json.RawMessage, cursorParam string) ([]json.RawMessa
 		return arrayItems, nextCursor, hasMore
 	}
 
-	return nil, "", false
+	nextCursor, hasMore := extractPaginationFromEnvelope(envelope, cursorParam)
+	return nil, nextCursor, hasMore
 }
 
 // isDryRunResponse detects the `{"dry_run": true}` sentinel that
@@ -1262,6 +1274,9 @@ func syncDependentResource(c interface {
 	RateLimit() float64
 }, db *store.Store, dep dependentResourceDef, sinceTS string, full bool, maxPages int, latestOnly bool, userParams *syncUserParams, out io.Writer) syncResult {
 	started := time.Now()
+	if db == nil {
+		return syncResult{Resource: dep.Name}
+	}
 
 	// Query parent table for the keys to substitute into the child path.
 	// When KeyField is empty, use the parent's primary key via ListIDs
@@ -1278,6 +1293,7 @@ func syncDependentResource(c interface {
 	}
 	if err != nil {
 		err = fmt.Errorf("querying parent table %s: %w", dep.ParentTable, err)
+		warnSyncState(dep.Name, db.RecordSyncFailure(dep.Name, store.SyncStatusError, "parent_query_error", err.Error()))
 		if !humanFriendly {
 			fmt.Fprintln(out, syncErrorJSON(dep.Name, "", err))
 		}
@@ -1305,6 +1321,7 @@ func syncDependentResource(c interface {
 	// Warn because hard errors are operational failures, not access-policy
 	// decisions.
 	var hardErrParents int
+	var upsertErrParents, cappedParents, stuckParents, missingCursorParents int
 	var firstHardErr error
 	pageSize := determinePaginationDefaults()
 	depSinceParam := syncResourceSinceParam(dep.Name)
@@ -1334,7 +1351,6 @@ func syncDependentResource(c interface {
 
 		cursor := ""
 		pagesFetched := 0
-		lastNextCursor := ""
 
 		for {
 			params := map[string]string{}
@@ -1389,12 +1405,15 @@ func syncDependentResource(c interface {
 				break
 			}
 
+			if isDryRunResponse(data) {
+				return syncResult{Resource: dep.Name, Duration: time.Since(started)}
+			}
 			items, nextCursor, hasMore := extractPageItems(data, pageSize.cursorParam)
 
 			// Page-int paginator fallback: mirrors syncResource so dependent
 			// resources on integer ?page=N APIs also advance past page 1.
 			// Guard on cursorType to cover every canonical spelling.
-			if pageSize.cursorType == "page" && nextCursor == "" && len(items) >= pageSize.limit {
+			if pageSize.cursorType == "page" && !hasMore && len(items) >= pageSize.limit {
 				currentPage, _ := strconv.Atoi(cursor)
 				if currentPage < 1 {
 					currentPage = 1
@@ -1404,13 +1423,16 @@ func syncDependentResource(c interface {
 			}
 
 			if len(items) == 0 {
+				if hasMore {
+					missingCursorParents++
+				}
 				break
 			}
 
 			// Inject parent_id into each item before upserting
 			for i, item := range items {
 				var obj map[string]json.RawMessage
-				if err := json.Unmarshal(item, &obj); err == nil {
+				if err := json.Unmarshal(item, &obj); err == nil && obj != nil {
 					parentIDJSON, _ := json.Marshal(parentID)
 					obj["parent_id"] = parentIDJSON
 					if modified, err := json.Marshal(obj); err == nil {
@@ -1421,6 +1443,10 @@ func syncDependentResource(c interface {
 
 			stored, extractFailures, err := db.UpsertBatch(dep.Name, items)
 			if err != nil {
+				upsertErrParents++
+				if firstHardErr == nil {
+					firstHardErr = err
+				}
 				if humanFriendly {
 					fmt.Fprintf(os.Stderr, "\n  %s: upsert error for parent %s: %v\n", dep.Name, parentID, err)
 				}
@@ -1453,6 +1479,9 @@ func syncDependentResource(c interface {
 			pagesFetched++
 
 			if maxPages > 0 && pagesFetched >= maxPages {
+				if !latestOnly || resourceSupportsPagination(dep.Name) && (hasMore || len(items) >= pageSize.limit) {
+					cappedParents++
+				}
 				if !latestOnly {
 					if humanFriendly {
 						fmt.Fprintf(os.Stderr, "\n  %s: reached --max-pages limit (%d pages, %d items) for parent %s\n", dep.Name, maxPages, totalCount, parentID)
@@ -1465,7 +1494,8 @@ func syncDependentResource(c interface {
 			// Sticky-cursor detector: see syncResource for rationale. Same shape
 			// here so dependent-resource page loops cannot burn the budget on a
 			// non-advancing next cursor.
-			if nextCursor != "" && nextCursor == lastNextCursor {
+			if nextCursor != "" && nextCursor == cursor {
+				stuckParents++
 				if humanFriendly {
 					fmt.Fprintf(os.Stderr, "\n  %s: API returned the same next cursor across two pages for parent %s; aborting to prevent budget waste.\n", dep.Name, parentID)
 				} else {
@@ -1473,11 +1503,10 @@ func syncDependentResource(c interface {
 				}
 				break
 			}
-			lastNextCursor = nextCursor
 			if !resourceSupportsPagination(dep.Name) {
 				break
 			}
-			if !hasMore || len(items) < pageSize.limit {
+			if !hasMore {
 				break
 			}
 			if nextCursor == "" {
@@ -1489,6 +1518,7 @@ func syncDependentResource(c interface {
 				} else {
 					// A cursor-based API reporting has_more without a next cursor
 					// cannot advance safely; stop instead of looping silently.
+					missingCursorParents++
 					break
 				}
 			}
@@ -1502,8 +1532,6 @@ func syncDependentResource(c interface {
 	if humanFriendly {
 		fmt.Fprintf(os.Stderr, "\n")
 	}
-
-	_ = db.SaveSyncState(dep.Name, "", totalCount)
 
 	// F4b symptom probe: items consumed and extracted but nothing landed.
 	// See syncResource for rationale.
@@ -1521,8 +1549,9 @@ func syncDependentResource(c interface {
 	// and the exit-code policy comment in newSyncCmd.RunE). When every parent
 	// was access-denied, surface a Warn so the summary and exit code reflect
 	// insufficient access.
-	if deniedParents+hardErrParents == len(parentIDs) && totalCount == 0 {
+	if deniedParents+hardErrParents+upsertErrParents == len(parentIDs) && totalCount == 0 {
 		if firstHardErr != nil {
+			warnSyncState(dep.Name, db.RecordSyncFailure(dep.Name, store.SyncStatusError, "dependent_parent_errors", firstHardErr.Error()))
 			return syncResult{
 				Resource: dep.Name,
 				Count:    0,
@@ -1530,6 +1559,7 @@ func syncDependentResource(c interface {
 				Duration: time.Since(started),
 			}
 		}
+		warnSyncState(dep.Name, db.RecordSyncFailure(dep.Name, store.SyncStatusDenied, "dependent_parent_denials", firstDenial.Message))
 		return syncResult{
 			Resource: dep.Name,
 			Count:    0,
@@ -1537,6 +1567,27 @@ func syncDependentResource(c interface {
 			Duration: time.Since(started),
 		}
 	}
+	status, reason, detail := store.SyncStatusIncomplete, "", ""
+	switch {
+	case firstHardErr != nil:
+		reason, detail = "dependent_parent_errors", firstHardErr.Error()
+	case deniedParents > 0:
+		reason, detail = "dependent_parent_denials", firstDenial.Message
+	case cappedParents > 0:
+		reason = "max_pages_cap_hit"
+		if latestOnly {
+			reason = "latest_only_cap_hit"
+		}
+	case stuckParents > 0:
+		reason = "stuck_pagination"
+	case missingCursorParents > 0:
+		reason = "missing_next_cursor"
+	case depExtractFailureTotal > 0 || depConsumedTotal > 0 && totalCount == 0:
+		reason = "id_extraction_failed"
+	default:
+		status = store.SyncStatusComplete
+	}
+	warnSyncState(dep.Name, db.SaveSyncResult(dep.Name, "", totalCount, status, reason, detail))
 	return syncResult{Resource: dep.Name, Count: totalCount, Duration: time.Since(started)}
 }
 

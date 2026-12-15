@@ -74,9 +74,11 @@ stored before a resource failed.`,
 			// --full clears the cursor here because syncResource reads
 			// existingCursor unconditionally; its full param only gates the
 			// since filter, not cursor reset. Mirrors newSyncCmd's pattern.
-			if full {
+			if full && !c.DryRun {
 				for _, resource := range resources {
-					_ = s.SaveSyncState(resource, "", 0)
+					if err := s.ClearSyncCursor(resource); err != nil {
+						return fmt.Errorf("resetting %s cursor: %w", resource, err)
+					}
 				}
 			}
 
