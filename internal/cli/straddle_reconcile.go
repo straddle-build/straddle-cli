@@ -20,24 +20,27 @@ type reconcilePayment struct {
 }
 
 type reconcileGroup struct {
-	FundingEventID string             `json:"funding_event_id"`
-	Status         string             `json:"status,omitempty"`
-	Direction      string             `json:"direction,omitempty"`
-	FundingAmount  int64              `json:"funding_amount"`
-	PaymentCount   int                `json:"payment_count"`
-	PaymentTotal   int64              `json:"payment_total"`
-	Payments       []reconcilePayment `json:"payments"`
+	FundingEventID string               `json:"funding_event_id"`
+	Status         string               `json:"status,omitempty"`
+	Direction      string               `json:"direction,omitempty"`
+	FundingAmount  int64                `json:"funding_amount"`
+	PaymentCount   int                  `json:"payment_count"`
+	PaymentTotal   int64                `json:"payment_total"`
+	Payments       []reconcilePayment   `json:"payments"`
+	Provenance     *analyticsProvenance `json:"provenance,omitempty"`
 }
 
 type reconcileBucket struct {
-	PaymentCount int                `json:"payment_count"`
-	PaymentTotal int64              `json:"payment_total"`
-	Payments     []reconcilePayment `json:"payments"`
+	PaymentCount int                  `json:"payment_count"`
+	PaymentTotal int64                `json:"payment_total"`
+	Payments     []reconcilePayment   `json:"payments"`
+	Provenance   *analyticsProvenance `json:"provenance,omitempty"`
 }
 
 type reconcileResult struct {
-	FundingEvents []reconcileGroup `json:"funding_events"`
-	Outstanding   reconcileBucket  `json:"outstanding"`
+	FundingEvents []reconcileGroup    `json:"funding_events"`
+	Outstanding   reconcileBucket     `json:"outstanding"`
+	Provenance    analyticsProvenance `json:"provenance"`
 }
 
 func toReconcilePayment(p straddlePayment) reconcilePayment {
@@ -114,6 +117,14 @@ func newReconcileCmd(flags *rootFlags) *cobra.Command {
 				}
 			}
 
+			prov, err := loadAnalyticsProvenance(cmd, flags, db, "payments", "funding_events")
+			if err != nil {
+				return err
+			}
+			if !straddleWantsJSON(cmd, flags) {
+				prov.print(cmd.OutOrStdout(), dbPath)
+			}
+
 			// Single funding-event view.
 			if fundingEvent != "" {
 				g := groups[fundingEvent]
@@ -124,7 +135,8 @@ func newReconcileCmd(flags *rootFlags) *cobra.Command {
 					}
 				}
 				if straddleWantsJSON(cmd, flags) {
-					return flags.printJSON(cmd, g)
+					g.Provenance = &prov
+					return printAnalyticsJSON(cmd, flags, g)
 				}
 				printReconcileGroup(cmd, *g)
 				return nil
@@ -136,7 +148,8 @@ func newReconcileCmd(flags *rootFlags) *cobra.Command {
 					bucket.Payments = []reconcilePayment{}
 				}
 				if straddleWantsJSON(cmd, flags) {
-					return flags.printJSON(cmd, bucket)
+					bucket.Provenance = &prov
+					return printAnalyticsJSON(cmd, flags, bucket)
 				}
 				w := cmd.OutOrStdout()
 				fmt.Fprintf(w, "Outstanding (not yet settled): %d payments, %s\n\n", bucket.PaymentCount, dollars(bucket.PaymentTotal))
@@ -145,7 +158,7 @@ func newReconcileCmd(flags *rootFlags) *cobra.Command {
 			}
 
 			// Full view.
-			result := reconcileResult{Outstanding: bucket}
+			result := reconcileResult{Outstanding: bucket, Provenance: prov}
 			if result.Outstanding.Payments == nil {
 				result.Outstanding.Payments = []reconcilePayment{}
 			}
@@ -161,7 +174,7 @@ func newReconcileCmd(flags *rootFlags) *cobra.Command {
 				result.FundingEvents = []reconcileGroup{}
 			}
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
 			if len(result.FundingEvents) == 0 && result.Outstanding.PaymentCount == 0 {

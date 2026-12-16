@@ -465,6 +465,55 @@ func TestAPIPassthroughPartialFailureWithoutFlagEmitsWarningExits6(t *testing.T)
 	}
 }
 
+func TestAPIPassthroughJSONQuietUnmatchedSelect(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, response string
+		wantExit               int
+	}{
+		{"read", "get", `{"data":[{"id":"ch_1"}]}`, 2},
+		{"write", "post", `{"data":{"id":"ch_1"}}`, 0},
+		{"partial failure", "post", apiPartialFailureBody, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateAPIConfig(t)
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			defer server.Close()
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			args := []string{"api", tc.method, "/v1/charges", "--json", "--quiet", "--select", "no_such_field"}
+			if tc.method == "post" {
+				args = append(args, "--stdin")
+			}
+			var stdout string
+			var err error
+			stderr := captureStderr(t, func() {
+				stdout, _, err = runRootForAPITest(t, args, "{}")
+			})
+			exit := 0
+			if err != nil {
+				exit = ExitCode(err)
+			}
+			if exit != tc.wantExit || stdout != "" {
+				t.Fatalf("want exit %d and empty stdout, got %d (%v), stdout %q", tc.wantExit, exit, err, stdout)
+			}
+			if tc.method == "get" {
+				if !strings.Contains(err.Error(), "matched no fields") {
+					t.Fatalf("missing selector diagnostic: %v", err)
+				}
+			} else if !strings.Contains(stderr, `warning: --select "no_such_field" matched no fields`) {
+				t.Fatalf("missing selector warning: %s", stderr)
+			}
+			if tc.wantExit == 6 && !strings.Contains(stderr, "warning: partial failure detected in raw API response: two ops failed") {
+				t.Fatalf("missing partial failure warning: %s", stderr)
+			}
+		})
+	}
+}
+
 func TestAPIPassthroughJSONQuietPartialFailureExits6(t *testing.T) {
 	isolateAPIConfig(t)
 	t.Setenv("STRADDLE_API_KEY", "test_key")

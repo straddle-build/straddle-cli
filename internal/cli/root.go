@@ -113,6 +113,7 @@ func RootCmd() *cobra.Command {
 func Execute() error {
 	var flags rootFlags
 	rootCmd := newRootCmd(&flags)
+	rootCmd.SetErr(cobraErrorWriter{os.Stderr})
 
 	err := rootCmd.Execute()
 	if err != nil && strings.Contains(err.Error(), "unknown flag") {
@@ -148,6 +149,19 @@ func Execute() error {
 		return usageErr(err)
 	}
 	return err
+}
+
+// Cobra writes each formatted error as one write, before its usage hint.
+type cobraErrorWriter struct{ stderr io.Writer }
+
+func (w cobraErrorWriter) Write(p []byte) (int, error) {
+	if !bytes.HasPrefix(p, []byte("Error: ")) {
+		return w.stderr.Write(p)
+	}
+	if _, err := io.WriteString(w.stderr, cliutil.RedactCredentials(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // isCobraUsageError reports whether err matches one of Cobra/pflag's
@@ -327,6 +341,7 @@ See README.md or the bundled SKILL.md for recipes.`,
 	rootCmd.AddCommand(newSyncCmd(flags))
 	rootCmd.AddCommand(newTailCmd(flags))
 	rootCmd.AddCommand(newEventsCmd(flags))
+	rootCmd.AddCommand(newWebhookCmd(flags))
 	rootCmd.AddCommand(newAnalyticsCmd(flags))
 	rootCmd.AddCommand(newWorkflowCmd(flags))
 	rootCmd.AddCommand(newAPICmd(flags))
@@ -343,6 +358,7 @@ See README.md or the bundled SKILL.md for recipes.`,
 	rootCmd.AddCommand(newSetupCmd(flags))
 	rootCmd.AddCommand(newUseAccountCmd(flags))
 	rootCmd.AddCommand(newVersionCliCmd())
+	rootCmd.AddCommand(newWizardCmd())
 	installGeneratedEndpoints(rootCmd, flags)
 
 	return rootCmd

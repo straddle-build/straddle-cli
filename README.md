@@ -49,7 +49,7 @@ export STRADDLE_ENVIRONMENT=sandbox
 
 Sandbox keys authenticate against `https://sandbox.straddle.com`. Production uses `https://production.straddle.com` and a separate key. The CLI defaults to sandbox; setting the environment explicitly makes the target clear in scripts.
 
-To save a key locally, use `straddle auth set-token`. An exported `STRADDLE_API_KEY` takes precedence over a saved token. See [authentication and configuration](docs/usage.md#configure-authentication) for PowerShell, saved credentials, and configuration paths, or the [API authentication guide](https://docs.straddle.com/api-reference/authentication) for key management.
+To save a key locally without putting it in shell history or process arguments, pipe it to `straddle auth set-token --stdin` (for example, `op read "op://Vault/Straddle/api-key" | straddle auth set-token --stdin`). An exported `STRADDLE_API_KEY` takes precedence over a saved token. See [authentication and configuration](docs/usage.md#configure-authentication) for PowerShell, saved credentials, and configuration paths, or the [API authentication guide](https://docs.straddle.com/api-reference/authentication) for key management.
 
 ## Choose your account context
 
@@ -78,13 +78,39 @@ straddle doctor
 straddle customers list --page-size 1 --data-source live --json
 ```
 
-The list command returns a JSON response from the sandbox API. An empty list is valid when the selected account has no customers. `doctor` reports configuration and connectivity; the authenticated list request confirms that your key can read customers.
+The list command returns a JSON response from the sandbox API. An empty list is valid when the selected account has no customers. `doctor` reports configuration and connectivity but does not confirm that your key works. The authenticated list request does.
+
+To verify the key and see what it can do, add `--verify-auth`:
+
+```sh
+straddle doctor --verify-auth --json
+```
+
+`--verify-auth` sends uncached read-only requests. It reports `auth_verification.status` (`valid`, `invalid`, `wrong_environment`, or `error`) and the `charges`, `payouts`, and `embed` values under `capabilities`. A capability is `null` when the API does not report it. After an HTTP `401` from Sandbox or Production, `doctor` asks the other environment whether it accepts the key, so a `wrong_environment` result names the environment to select.
+
+Every `doctor` run reports `environment_conflict` when `STRADDLE_BASE_URL` sends requests to a different origin than `STRADDLE_ENVIRONMENT` selects. Unset one of the two variables to resolve it. To use `doctor` as a CI check, add `--fail-on` with one of the following levels:
+
+- `error` exits nonzero on any failure, including an environment conflict.
+- `stale` also exits nonzero when the local cache is stale.
+- `warn` also exits nonzero on any warning.
 
 List commands return one page by default. Add `--all` to fetch the remaining pages. Use each command's help to find its filters:
 
 ```sh
 straddle customers list --help
 ```
+
+## Seed Sandbox data
+
+A new Sandbox account has nothing to sync. Create a fixed set of fixtures:
+
+```sh
+straddle sandbox seed
+```
+
+`sandbox seed` creates a verified customer, a customer in review, an active and a rejected paykey, a paid charge, a charge that fails with R01 (insufficient funds), and a payout (`sandbox_outcome: paid`). It prints each fixture's ID, current status, and whether this run created or reused it, then the commands to run next. Sandbox processes charges asynchronously, usually within 1-2 minutes; run `sandbox seed` again to see updated statuses. After that, `sync`, `pipeline`, `returns`, and `review-queue` have data to show. `reconcile` also needs a funding event: `straddle funding-events create --funding-event-job-type charges` simulates one for the whole account.
+
+Each fixture's `external_id` comes from `--seed-key` (default `default`), so running the command again reuses the existing fixtures instead of creating duplicates. Pass another `--seed-key` for a separate set. SaaS and marketplace platforms need an embedded account for the charges and payouts. The command writes only to Sandbox or a local test server and refuses production, even with `--yes`.
 
 ## Sync and investigate payments
 
@@ -110,6 +136,23 @@ The following commands answer common operational questions using synced data.
 | Find expiring or unblock-eligible paykeys | `straddle expiring --days 14 --json` |
 
 A local report reflects the last sync. Check a payment's current API status before acting on it. See [local data and analytics](docs/usage.md#sync-and-query-local-data) for freshness, strict sync checks, and search options.
+
+## Test your webhook receiver
+
+Send signed Straddle webhook events to your receiver and check its answers:
+
+```sh
+export STRADDLE_WEBHOOK_SECRET=whsec_...
+straddle webhook fire http://localhost:3000/webhooks
+```
+
+`webhook fire` sends `paykey.review`, `paykey.active`, `charge.paid`, `charge.reversed`, and `payout.paid` for one account, customer, paykey, charge, and payout, signed the way Straddle signs them. `--event` picks the events and their order. A delivery passes on a 2xx response. A redirect fails, as it does for Straddle. The command reports each check and exits non-zero when any check fails.
+
+- `--format fifo` sends every event in one ordered batch with `svix-*` headers, for a FIFO endpoint. The default, `standard`, sends one event per request with `webhook-*` headers.
+- `--duplicate` redelivers each message with the same message ID and `event_id`. The receiver must accept it again with 2xx.
+- `--invalid-signature` also sends a message with a tampered signature. The receiver must reject it with 4xx.
+
+Copy the signing secret shown with your webhook endpoint in the Straddle dashboard. The command reads it from `STRADDLE_WEBHOOK_SECRET`, or from standard input with `--secret-stdin`, and never prints the secret or the signatures. The URL must use HTTPS, or HTTP on `localhost`, `127.0.0.1`, or `::1`.
 
 ## Output formats
 

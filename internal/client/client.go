@@ -14,12 +14,14 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/straddle-build/straddle-cli/internal/cliutil"
@@ -34,6 +36,11 @@ const BinaryResponseHeader = "X-Straddle-Binary-Response"
 // bodies routinely contain customer PII, so expired entries must not
 // linger until a later mutation wholesale-invalidates the cache directory.
 const cacheTTL = 5 * time.Minute
+
+// httpCacheVersion namespaces the on-disk HTTP GET cache so upgrades from
+// unversioned v1.1.1 layouts cannot replay stale opaque entries that may
+// hold unmasked PII.
+const httpCacheVersion = "v2"
 
 // userAgentProduct is the product token sent on every outbound request.
 // The Straddle API parses User-Agent as an RFC 9110 product list and
@@ -65,9 +72,12 @@ type Client struct {
 	// The CLI supplies its consent policy; dry runs and read-only calls skip it.
 	ConfirmWrite func(method, targetURL string) error
 	// Version is the CLI version reported in the User-Agent header.
-	Version  string
-	cacheDir string
-	limiter  *cliutil.AdaptiveLimiter
+	Version         string
+	cacheDir        string
+	defaultCacheDir string
+	legacyCacheDir  string
+	legacyCacheOnce sync.Once
+	limiter         *cliutil.AdaptiveLimiter
 }
 
 // APIError carries HTTP status information for structured exit codes.
@@ -107,15 +117,21 @@ func newHTTPClient(timeout time.Duration, jar http.CookieJar) *http.Client {
 }
 
 func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
-	homeDir, _ := os.UserHomeDir()
-	cacheDir := filepath.Join(homeDir, ".cache", "straddle", "http")
+	homeDir, homeErr := os.UserHomeDir()
+	var legacyCacheDir, cacheDir string
+	if homeErr == nil && homeDir != "" {
+		legacyCacheDir = filepath.Join(homeDir, ".cache", "straddle", "http")
+		cacheDir = filepath.Join(legacyCacheDir, httpCacheVersion)
+	}
 	httpClient := newHTTPClient(timeout, nil)
 	c := &Client{
-		BaseURL:    strings.TrimRight(cfg.EffectiveBaseURL(), "/"),
-		Config:     cfg,
-		HTTPClient: httpClient,
-		cacheDir:   cacheDir,
-		limiter:    cliutil.NewAdaptiveLimiter(rateLimit),
+		BaseURL:         strings.TrimRight(cfg.EffectiveBaseURL(), "/"),
+		Config:          cfg,
+		HTTPClient:      httpClient,
+		cacheDir:        cacheDir,
+		defaultCacheDir: cacheDir,
+		legacyCacheDir:  legacyCacheDir,
+		limiter:         cliutil.NewAdaptiveLimiter(rateLimit),
 	}
 	// CheckRedirect re-derives auth on each hop. Go's default replays the
 	// original Authorization header verbatim, which breaks nonce-bound
@@ -126,36 +142,77 @@ func New(cfg *config.Config, timeout time.Duration, rateLimit float64) *Client {
 	// static auth and freshly-signed for nonce-bound auth.
 	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
-			// Match Go's defaultCheckRedirect: a plain error so Client.Do
-			// returns it through do()'s err != nil branch. ErrUseLastResponse
-			// would cause Do to return the 3xx with nil error, which do()
-			// would then classify as a successful response and hand the HTML
-			// "Moved Permanently" body back to the caller.
-			return errors.New("stopped after 10 redirects")
+			return NonRetryable(errors.New("stopped after 10 redirects"))
 		}
-		// A redirect that downgrades https→http must never carry the
-		// credential: Go's header copier has already run for this hop, and
-		// net/http only considers stripping sensitive headers when the
-		// host changes — so a same-host (or subdomain) downgrade arrives
-		// here with the original Authorization already copied into req.
-		// Delete it regardless of host; plaintext gets no credential.
-		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-			req.Header.Del("Authorization")
+		prev := via[len(via)-1]
+		if isMutatingVerb(prev.Method) && req.Method != prev.Method {
+			if req.Response != nil {
+				return NonRetryable(fmt.Errorf("refused HTTP %d redirect that would rewrite %s to %s", req.Response.StatusCode, prev.Method, req.Method))
+			}
+			return NonRetryable(fmt.Errorf("refused redirect that would rewrite %s to %s", prev.Method, req.Method))
+		}
+		if prev.URL.Scheme == "https" && req.URL.Scheme == "http" &&
+			(isMutatingVerb(prev.Method) || prev.Body != nil || prev.GetBody != nil || req.Body != nil || req.GetBody != nil) {
+			return NonRetryable(errors.New("refused HTTPS to HTTP redirect for a write or request with a body"))
+		}
+		// net/http copies custom headers even to unrelated hosts. Forward only
+		// the headers needed to negotiate and replay the request.
+		if !redirectAllowsAuth(via, req) {
+			for key := range req.Header {
+				switch key {
+				case "Accept", "Content-Type", "User-Agent", idempotencyKeyHeader:
+				default:
+					delete(req.Header, key)
+				}
+			}
 			return nil
 		}
-		// Same-host gate mirrors Go's shouldCopyHeaderOnRedirect: a
-		// cross-domain 3xx (open redirect or partner handoff) must not
-		// receive the auth credential, even though we are inside
-		// CheckRedirect where Go's automatic stripping has already run.
-		// Same-host http→http (loopback mocks) keeps its credential.
-		if req.URL.Host == via[0].URL.Host {
-			if h, err := c.authHeader(); err == nil && h != "" {
-				req.Header.Set("Authorization", h) //nolint:gosec // deliberate: re-derived per hop for nonce-bound schemes; downgrades are rejected above
-			}
+		if h, err := c.authHeader(); err == nil && h != "" {
+			req.Header.Set("Authorization", h) //nolint:gosec // deliberate: re-derived per hop for nonce-bound schemes; cross-origin and https downgrades are stripped above
 		}
 		return nil
 	}
 	return c
+}
+
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a.Scheme != b.Scheme || effectivePort(a) != effectivePort(b) {
+		return false
+	}
+	left, right := a.Hostname(), b.Hostname()
+	if left == right {
+		return true
+	}
+	if strings.Contains(left, ":") || strings.Contains(right, ":") {
+		// Compare the address numerically, but the interface zone verbatim.
+		x, err := netip.ParseAddr(left)
+		y, otherErr := netip.ParseAddr(right)
+		return err == nil && otherErr == nil && x == y
+	}
+	return strings.EqualFold(left, right)
+}
+
+func redirectAllowsAuth(via []*http.Request, target *http.Request) bool {
+	origin := via[0].URL
+	if !sameOrigin(origin, target.URL) {
+		return false
+	}
+	for _, hop := range via[1:] {
+		if !sameOrigin(origin, hop.URL) {
+			return false
+		}
+	}
+	return true
 }
 
 // RateLimit returns the current effective rate limit in req/s. Returns 0 if disabled.
@@ -168,6 +225,7 @@ func (c *Client) Get(path string, params map[string]string) (json.RawMessage, er
 }
 
 func (c *Client) GetWithHeaders(path string, params map[string]string, headers map[string]string) (json.RawMessage, error) {
+	c.retireLegacyCache()
 	// Check cache for GET requests
 	if !c.NoCache && !c.DryRun && c.cacheDir != "" {
 		if cached, ok := c.readCache(path, params, headers); ok {
@@ -182,6 +240,7 @@ func (c *Client) GetWithHeaders(path string, params map[string]string, headers m
 }
 
 func (c *Client) GetWithValues(path string, query url.Values, headers map[string]string) (json.RawMessage, error) {
+	c.retireLegacyCache()
 	cachePath := path
 	if encodedQuery := query.Encode(); encodedQuery != "" {
 		cachePath += "?" + encodedQuery
@@ -326,10 +385,29 @@ func (c *Client) writeCache(path string, params map[string]string, headers map[s
 // after a mutation cannot return a stale snapshot. Selective per-resource
 // invalidation rejected: cache keys are opaque sha256 hashes.
 func (c *Client) invalidateCache() {
+	c.retireLegacyCache()
 	if c.cacheDir == "" {
 		return
 	}
 	_ = os.RemoveAll(c.cacheDir)
+}
+
+func (c *Client) retireLegacyCache() {
+	if c.DryRun || c.legacyCacheDir == "" || c.cacheDir != c.defaultCacheDir {
+		return
+	}
+	c.legacyCacheOnce.Do(func() {
+		entries, err := os.ReadDir(c.legacyCacheDir)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			if entry.Name() == httpCacheVersion && entry.IsDir() {
+				continue
+			}
+			_ = os.RemoveAll(filepath.Join(c.legacyCacheDir, entry.Name()))
+		}
+	})
 }
 
 func (c *Client) Post(path string, body any) (json.RawMessage, int, error) {
@@ -634,6 +712,11 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 	const maxRetries = 3
 	var lastErr error
 
+	formBoundary := ""
+	if isForm {
+		formBoundary = newBoundary()
+	}
+
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		// Proactive rate limiting — wait before sending
 		c.limiter.Wait()
@@ -645,7 +728,7 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 			contentType = "application/json"
 		}
 		if isForm {
-			formReader, length, formType, err := form.open()
+			formReader, length, formType, err := form.openWithBoundary(formBoundary)
 			if err != nil {
 				return nil, 0, fmt.Errorf("opening upload: %w", err)
 			}
@@ -661,6 +744,21 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 		}
 		if isForm {
 			req.ContentLength = contentLength
+			expectedLength := contentLength
+			// http.NewRequest only sets GetBody for in-memory readers. Provide
+			// a fresh streaming reopen with the same boundary so 307/308 hops
+			// replay the upload instead of returning the 3xx unfollowed.
+			req.GetBody = func() (io.ReadCloser, error) {
+				r, length, _, err := form.openWithBoundary(formBoundary)
+				if err != nil {
+					return nil, err
+				}
+				if length != expectedLength {
+					_ = r.Close()
+					return nil, NonRetryable(fmt.Errorf("reopening upload: size changed from %d to %d bytes", expectedLength, length))
+				}
+				return r, nil
+			}
 		}
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
@@ -736,8 +834,8 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 			return nil, 0, fmt.Errorf("reading response: %w", err)
 		}
 
-		// Success
-		if resp.StatusCode < 400 {
+		// Only 2xx indicates completion; unfollowed 3xx responses must fail.
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			c.limiter.OnSuccess()
 			if method != http.MethodGet && !c.DryRun {
 				c.invalidateCache()
@@ -764,7 +862,7 @@ func (c *Client) doInternalWithValues(method, path string, params map[string]str
 			Method:     method,
 			Path:       path,
 			StatusCode: resp.StatusCode,
-			Body:       cliutil.RedactCredentials(truncateBody(respBody)),
+			Body:       truncateBody(respBody),
 		}
 
 		// Rate limited - adjust adaptive limiter and retry
@@ -984,8 +1082,10 @@ func maskToken(token string) string {
 
 func truncateBody(b []byte) string {
 	const maxBytes = 4096
-	if len(b) <= maxBytes {
-		return string(b)
+	redacted := cliutil.RedactCredentials(string(b))
+	truncated, ok := cliutil.TruncateUTF8(redacted, maxBytes)
+	if !ok {
+		return truncated
 	}
-	return strings.ToValidUTF8(string(b[:maxBytes]), "") + "..."
+	return truncated + "..."
 }

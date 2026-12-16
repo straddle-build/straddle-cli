@@ -80,9 +80,11 @@ func newSandboxCmd(flags *rootFlags) *cobra.Command {
 		Annotations: map[string]string{"mcp:read-only": "true"},
 		Long: "Print Straddle's sandbox simulation contract: the config.sandbox_outcome\n" +
 			"values for customers, paykeys, charges, and payouts, plus the sandbox test\n" +
-			"bank values. Optional topic: outcomes | bank | all (default all).",
+			"bank values. Optional topic: outcomes | bank | all (default all).\n\n" +
+			"To create Sandbox fixtures that use these outcomes, run 'straddle sandbox seed'.",
 		Example: "  straddle sandbox outcomes --json\n" +
-			"  straddle sandbox bank",
+			"  straddle sandbox bank\n" +
+			"  straddle sandbox seed",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			topic := "all"
 			if len(args) > 0 {
@@ -129,6 +131,7 @@ func newSandboxCmd(flags *rootFlags) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.AddCommand(newSandboxSeedCmd(flags))
 	return cmd
 }
 

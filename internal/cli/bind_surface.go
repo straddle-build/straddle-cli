@@ -76,6 +76,9 @@ func bindSurface(cmd *cobra.Command, s surface.Surface) func(args []string) (bou
 		if len(args) < len(s.PathParams) {
 			return req, usageErr(fmt.Errorf("%s is required", s.PathParams[len(args)]))
 		}
+		if len(args) > len(s.PathParams) {
+			return req, usageErr(fmt.Errorf("too many arguments: expected %d, got %d", len(s.PathParams), len(args)))
+		}
 		for i, name := range s.PathParams {
 			req.Path = replacePathParam(req.Path, name, args[i])
 		}

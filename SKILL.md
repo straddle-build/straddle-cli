@@ -98,8 +98,10 @@ These capabilities aren't available in any other tool for this API.
   _Use to confirm a charge or payout changed state (created, paid, returned) from the terminal, or to test a local webhook handler, without deploying a public receiver._
 
   ```bash
-  straddle events tail --from-now --forward-to http://localhost:3000/webhooks
+  straddle events tail --from-now --forward-to http://localhost:3000/webhooks --write-env .env
   ```
+
+  `--forward-to` accepts only a loopback URL and signs each delivery with `webhook-*` headers. The secret comes from `STRADDLE_WEBHOOK_SECRET`, or stdin with `--secret-stdin`. `--write-env .env` saves it for the handler and generates one when none is set; it refuses to replace a saved secret without `--force`, so later runs export the saved value instead. Add `--metadata-only` to replace each NDJSON `payload`, which can contain paykeys and personal data, with event and resource metadata.
 
 ### Full API coverage
 - **`api`** - Browse hidden API interfaces or call a raw API path with the same auth, account scoping, dry-run, verify, output, and redaction behavior as the friendly commands.
@@ -237,7 +239,7 @@ List the synced charges and payouts that rolled into one funding event so you ca
 straddle pipeline --cancelable --json --select id,type,status,amount
 ```
 
-Narrow the pipeline to only payments still in a modifiable state and project just the fields you need.
+Narrow the pipeline to only payments still in a modifiable state and project just the fields you need. The result is an object: `payments` holds the selected fields of each payment, beside `cancelable_count`, `cancelable_total`, and `provenance`. When `provenance.complete` is `false`, the local sync is partial and the list can miss payments. Use `--csv` in place of `--json` to print the payment rows alone.
 
 ### Rank repeat ACH returners
 
@@ -263,6 +265,14 @@ straddle sandbox outcomes --json
 
 Look up the exact sandbox_outcome value to pass on a create call to force paid, failed, or reversed in tests.
 
+### Seed an empty Sandbox account
+
+```bash
+straddle sandbox seed --agent
+```
+
+Create a verified and a review customer, an active and a rejected paykey, a paid charge, a charge that fails with R01, and a payout (`sandbox_outcome: paid`), then run `straddle sync` before `pipeline`, `returns`, `reconcile`, or `review-queue`. Sandbox processes charges asynchronously within a few minutes; re-running with the same `--seed-key` reuses the fixtures and shows their current statuses. The command writes only to Sandbox or a local test server, even with `--yes`.
+
 ### Watch a Sandbox payment's notifications
 
 ```bash
@@ -271,6 +281,14 @@ timeout 120 straddle events tail --consumer agent-$(date +%s) --from-now --accou
 ```
 
 Start the tail before creating the charge: a new consumer with `--from-now` begins at the newest event. Each NDJSON line is `{offset, timestamp, event_type, payload}`; `payload` is the webhook body. Stopping with SIGINT or SIGTERM commits what was printed, so rerunning with the same `--consumer` resumes without duplicates.
+
+### Test a webhook receiver
+
+```bash
+straddle webhook fire http://localhost:3000/webhooks --duplicate --invalid-signature --agent
+```
+
+Send signed `paykey.review`, `paykey.active`, `charge.paid`, `charge.reversed`, and `payout.paid` events that share one account, customer, paykey, charge, and payout; `--event` picks a subset and its order. `--duplicate` expects 2xx again on a redelivery with the same message ID and `event_id`; `--invalid-signature` expects 4xx for a tampered signature. Add `--format fifo` for a FIFO endpoint (one ordered batch, `svix-*` headers). The secret comes from `STRADDLE_WEBHOOK_SECRET`, or stdin with `--secret-stdin`, and is never printed. The URL must be HTTPS, or HTTP on a loopback host. The result has `ok`, `passed`, `failed`, and one `deliveries` entry per check; the command exits non-zero when any check fails.
 
 ### Call a newly published endpoint
 
@@ -286,9 +304,15 @@ Use `--all` on paginated list commands. See the authoritative [pagination behavi
 
 ## Auth Setup
 
-Straddle uses a Bearer JWT API key. Set `STRADDLE_API_KEY` or save one with `straddle auth set-token`; set `STRADDLE_ENVIRONMENT=sandbox|production` when you need a non-default environment. Sandbox keys only work against `sandbox.straddle.com` and production keys only work against `production.straddle.com`. The default environment is sandbox so you never hit live money movement by accident. Platform (Embed) integrators declare an integration type once and the CLI then scopes calls to the right embedded account automatically. Platform ID, Organization ID, and Account ID are three different identifiers, do not interchange them.
+Straddle uses a Bearer JWT API key. Set `STRADDLE_API_KEY` or save one via stdin with `straddle auth set-token --stdin`; set `STRADDLE_ENVIRONMENT=sandbox|production` when you need a non-default environment. Sandbox keys only work against `sandbox.straddle.com` and production keys only work against `production.straddle.com`. The default environment is sandbox so you never hit live money movement by accident. Platform (Embed) integrators declare an integration type once and the CLI then scopes calls to the right embedded account automatically. Platform ID, Organization ID, and Account ID are three different identifiers, do not interchange them.
 
-Run `straddle doctor` to verify setup.
+Run `straddle doctor --verify-auth --agent` to confirm the key authenticates against the selected environment. Plain `doctor` only reports whether a key is present. Read the following fields:
+
+- `auth_verification.status` is `valid`, `invalid`, `wrong_environment` (the key belongs to the other environment, named in `key_origin`), `error`, or `skipped` under `--dry-run`.
+- `capabilities` holds `charges`, `payouts`, and `embed`. `null` means the API did not report the value; do not infer it.
+- `environment_conflict` appears on every `doctor` run when `STRADDLE_BASE_URL` sends requests to a different origin than `STRADDLE_ENVIRONMENT` selects. Unset one of them.
+
+`--fail-on error|stale|warn` exits nonzero at that level or worse; an environment conflict counts as an error.
 
 For credential replacement and precedence behavior, see [Authentication](README.md#authentication).
 

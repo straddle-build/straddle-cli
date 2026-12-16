@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -21,11 +22,9 @@ import (
 // archive` invocation — even though `straddle sync` archived it. After the
 // fix, archive runs the dependent pass after the flat loop, mirroring sync.
 //
-// This test also covers the downstream discriminator routing the bug report
-// calls out: capability_request items with type=charges / type=payouts are
-// dispatched into the charges/payouts tables (discriminatorDispatchers in
-// sync.go), so archive must land them there too — not only in the generic
-// capability_requests table.
+// All capability requests, including type=charges and type=payouts, stay in
+// capability_requests and must never be written into the charges or payouts
+// payment tables.
 func TestWorkflowArchiveStoresDependentCapabilityRequests(t *testing.T) {
 	isolateAPIConfig(t)
 	t.Setenv("HOME", t.TempDir())
@@ -60,6 +59,7 @@ func TestWorkflowArchiveStoresDependentCapabilityRequests(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("workflow archive returned error: %v\nstderr: %s", runErr, stderr)
 	}
+	assertFreshCapabilityTables(t, dbPath, 4)
 	// Stdout must remain a single JSON summary object (no NDJSON leakage
 	// from the dependent pass, which runs under the forced humanFriendly=true
 	// that keeps archive's stdout clean for its own summary).
@@ -95,11 +95,9 @@ func TestWorkflowArchiveStoresDependentCapabilityRequests(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listing capability_requests: %v", err)
 	}
-	if len(capReqs) != 2 {
-		t.Fatalf("capability_requests rows = %d, want 2 (archive must store the dependent resource; before the fix this was 0)", len(capReqs))
+	if len(capReqs) != 4 {
+		t.Fatalf("capability_requests rows = %d, want 4", len(capReqs))
 	}
-	// Each capability_request item must carry the parent_id the dependent
-	// runner injected, so search/sql can surface the owning account.
 	parentByID := map[string]string{}
 	for _, raw := range capReqs {
 		var obj map[string]any
@@ -110,38 +108,61 @@ func TestWorkflowArchiveStoresDependentCapabilityRequests(t *testing.T) {
 		parent, _ := obj["parent_id"].(string)
 		parentByID[id] = parent
 	}
-	if parentByID["cr-doc-1"] != "acc1" || parentByID["cr-doc-2"] != "acc2" {
-		t.Errorf("capability_request parent_id mapping = %v, want cr-doc-1->acc1 and cr-doc-2->acc2", parentByID)
+	wantParents := map[string]string{
+		"cr-doc-1": "acc1",
+		"cr-chg-1": "acc1",
+		"cr-doc-2": "acc2",
+		"cr-pay-1": "acc2",
+	}
+	for id, wantParent := range wantParents {
+		if parentByID[id] != wantParent {
+			t.Errorf("capability_request %q parent_id = %q, want %q (all=%v)", id, parentByID[id], wantParent, parentByID)
+		}
 	}
 
-	// Downstream discriminator routing: type=charges and type=payouts
-	// capability_request items must land in the charges/payouts tables via
-	// discriminatorDispatchers, not be stranded in the generic table.
 	charges, err := db.List("charges", 100)
 	if err != nil {
 		t.Fatalf("listing charges: %v", err)
 	}
-	if len(charges) != 1 {
-		t.Errorf("charges rows = %d, want 1 (the type=charges capability_request must be dispatched to the charges table)", len(charges))
+	if len(charges) != 0 {
+		t.Errorf("charges rows = %d, want 0", len(charges))
 	}
 	payouts, err := db.List("payouts", 100)
 	if err != nil {
 		t.Fatalf("listing payouts: %v", err)
 	}
-	if len(payouts) != 1 {
-		t.Errorf("payouts rows = %d, want 1 (the type=payouts capability_request must be dispatched to the payouts table)", len(payouts))
+	if len(payouts) != 0 {
+		t.Errorf("payouts rows = %d, want 0", len(payouts))
 	}
 
-	// workflow status surfaces capability_requests too: confirm Status()
-	// (the read path `workflow status` uses) reports the dependent row count.
+	for _, tc := range []struct {
+		table string
+		want  int
+	}{
+		{"capability_requests", 4},
+		{"charges", 0},
+		{"payouts", 0},
+	} {
+		var count int
+		if err := db.ScanTable(context.Background(), tc.table, func(string, []byte) { count++ }); err != nil {
+			t.Fatalf("scanning typed %s table: %v", tc.table, err)
+		}
+		if count != tc.want {
+			t.Errorf("typed %s rows = %d, want %d", tc.table, count, tc.want)
+		}
+	}
+
 	status, err := db.Status()
 	if err != nil {
 		t.Fatalf("store status: %v", err)
 	}
-	if got := status["capability_requests"]; got != 2 {
-		t.Errorf("status capability_requests = %d, want 2", got)
+	if got := status["capability_requests"]; got != 4 {
+		t.Errorf("status capability_requests = %d, want 4", got)
 	}
-	if got := status["charges"]; got != 1 {
-		t.Errorf("status charges = %d, want 1", got)
+	if got := status["charges"]; got != 0 {
+		t.Errorf("status charges = %d, want 0", got)
+	}
+	if got := status["payouts"]; got != 0 {
+		t.Errorf("status payouts = %d, want 0", got)
 	}
 }

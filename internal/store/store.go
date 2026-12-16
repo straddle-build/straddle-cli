@@ -6,6 +6,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -14,10 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/straddle-build/straddle-cli/internal/cliutil"
 	_ "modernc.org/sqlite"
 )
 
@@ -41,7 +44,7 @@ func IsUUID(s string) bool {
 // shape — adding columns, dropping indexes, changing FTS5 tokenizers —
 // so an older binary refuses to open a newer database rather than silently
 // producing wrong results against a schema it cannot read.
-const StoreSchemaVersion = 3
+const StoreSchemaVersion = 5
 
 const resourcesFTSCreateSQL = `CREATE VIRTUAL TABLE IF NOT EXISTS resources_fts USING fts5(
 	id, resource_type, content, tokenize='porter unicode61'
@@ -75,6 +78,8 @@ type Store struct {
 	// or stamps it, and the raw *sql.DB is never exposed.
 	scope Scope
 }
+
+func (s *Store) Scope() Scope { return s.scope }
 
 func validateScope(scope Scope) error {
 	if strings.TrimSpace(scope.Environment) == "" {
@@ -344,6 +349,9 @@ func (s *Store) backfillColumns(ctx context.Context, conn *sql.Conn) error {
 		{table: "sync_state", column: "last_cursor", decl: "TEXT"},
 		{table: "sync_state", column: "last_synced_at", decl: "DATETIME"},
 		{table: "sync_state", column: "total_count", decl: "INTEGER DEFAULT 0"},
+		{table: "sync_state", column: "sync_status", decl: "TEXT NOT NULL DEFAULT ''"},
+		{table: "sync_state", column: "status_reason", decl: "TEXT NOT NULL DEFAULT ''"},
+		{table: "sync_state", column: "error_detail", decl: "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.ensureColumn(ctx, conn, c.table, c.column, c.decl); err != nil {
 			return err
@@ -397,7 +405,10 @@ func (s *Store) migrate(ctx context.Context) error {
 			resource_type TEXT PRIMARY KEY,
 			last_cursor TEXT,
 			last_synced_at DATETIME,
-			total_count INTEGER DEFAULT 0
+			total_count INTEGER DEFAULT 0,
+			sync_status TEXT NOT NULL DEFAULT '',
+			status_reason TEXT NOT NULL DEFAULT '',
+			error_detail TEXT NOT NULL DEFAULT ''
 		)`,
 		resourcesFTSCreateSQL,
 		`CREATE TABLE IF NOT EXISTS "accounts" (
@@ -807,6 +818,11 @@ func (s *Store) migrate(ctx context.Context) error {
 		if err := migrateScopeColumns(ctx, conn); err != nil {
 			return fmt.Errorf("migrating local store scope: %w", err)
 		}
+		if current < 4 {
+			if err := migrateMisroutedCapabilityRequests(ctx, conn); err != nil {
+				return fmt.Errorf("migrating misrouted capability requests: %w", err)
+			}
+		}
 		// Stamp the schema version. On a fresh DB this writes the current
 		// StoreSchemaVersion; on an already-stamped DB this is a no-op
 		// write of the same value.
@@ -1023,18 +1039,185 @@ func migrateScopeColumns(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 	for _, r := range indexed {
-		if _, err := conn.ExecContext(ctx,
-			`INSERT INTO resources_fts (rowid, scope_environment, scope_account, id, resource_type, content) VALUES (?, ?, ?, ?, ?, ?)`,
-			scopedFTSRowID(r.scope, r.resourceType, r.id), r.scope.Environment, r.scope.Account, r.id, r.resourceType, r.data,
-		); err != nil {
+		if err := indexScopedResource(ctx, conn, r.scope, r.resourceType, r.id, r.data); err != nil {
 			return fmt.Errorf("rebuilding resources_fts: %w", err)
 		}
 	}
 	return nil
 }
 
-// scopedFTSRowID keys the FTS row by scope as well as resource, so the same
-// resource ID in two scopes never shares (and never deletes) an FTS row.
+const (
+	misroutedCapabilityHead = `CASE
+		WHEN NOT json_valid(data) THEN 0
+		ELSE (CASE WHEN json_type(data, '$.type') IS NULL THEN data ->> '$.Type' ELSE data ->> '$.type' END) = `
+	misroutedCapabilityTail = `
+			AND json_type(data, '$.paykey') IS NULL
+			AND json_type(data, '$.amount') IS NULL
+			AND json_type(data, '$.payment_date') IS NULL
+	END`
+	misroutedResourcesPredicate = misroutedCapabilityHead + `resource_type` + misroutedCapabilityTail
+	misroutedChargesPredicate   = misroutedCapabilityHead + `'charges'` + misroutedCapabilityTail
+	misroutedPayoutsPredicate   = misroutedCapabilityHead + `'payouts'` + misroutedCapabilityTail
+)
+
+func deleteFTSRows(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, scope Scope, resourceType, id string) error {
+	_, err := q.ExecContext(ctx, `DELETE FROM resources_fts WHERE rowid IN (
+		SELECT rowid FROM resources_fts WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?
+	)`, scope.Environment, scope.Account, resourceType, id)
+	return err
+}
+
+// migrateMisroutedCapabilityRequests repairs pre-upgrade databases where sync's
+// removed discriminator dispatcher wrote type=charges/payouts capability
+// requests into the charges and payouts payment tables.
+func migrateMisroutedCapabilityRequests(ctx context.Context, conn *sql.Conn) error {
+	// Restore missing generic projections first so typed-only requests take
+	// exactly the same winner selection and indexing path as other requests.
+	const restore = `INSERT INTO resources
+		(scope_environment, scope_account, resource_type, id, data, synced_at, updated_at)
+		SELECT scope_environment, scope_account, ?, id, data, synced_at, synced_at FROM `
+	const keepExisting = ` ON CONFLICT(scope_environment, scope_account, resource_type, id) DO NOTHING`
+	for _, source := range []struct{ table, query string }{
+		{"charges", restore + `charges WHERE ` + misroutedChargesPredicate + keepExisting},
+		{"payouts", restore + `payouts WHERE ` + misroutedPayoutsPredicate + keepExisting},
+	} {
+		if _, err := conn.ExecContext(ctx, source.query, source.table); err != nil {
+			return fmt.Errorf("restoring typed-only requests from %s: %w", source.table, err)
+		}
+	}
+
+	rows, err := conn.QueryContext(ctx, `
+		SELECT scope_environment, scope_account, resource_type, id, data, synced_at, updated_at
+		FROM resources
+		WHERE resource_type IN ('charges', 'payouts') AND `+misroutedResourcesPredicate+`
+		ORDER BY scope_environment, scope_account, resource_type, id`)
+	if err != nil {
+		return fmt.Errorf("reading misrouted capability requests: %w", err)
+	}
+	type misroutedRow struct {
+		scope        Scope
+		resourceType string
+		id           string
+		data         string
+		syncedAt     any
+		updatedAt    any
+	}
+	var misrouted []misroutedRow
+	for rows.Next() {
+		var r misroutedRow
+		if err := rows.Scan(&r.scope.Environment, &r.scope.Account, &r.resourceType, &r.id, &r.data, &r.syncedAt, &r.updatedAt); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scanning misrouted capability request: %w", err)
+		}
+		misrouted = append(misrouted, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterating misrouted capability requests: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	for _, r := range misrouted {
+		misroutedTime := effectiveResourceTime(r.updatedAt, r.syncedAt)
+		existing, err := conn.QueryContext(ctx, `SELECT updated_at, synced_at FROM resources
+			WHERE scope_environment = ? AND scope_account = ? AND id = ?
+			AND resource_type IN ('capability_requests', 'capability-requests') AND json_valid(data)`,
+			r.scope.Environment, r.scope.Account, r.id)
+		if err != nil {
+			return err
+		}
+		shouldPromote := true
+		for existing.Next() {
+			var updated, synced any
+			if err := existing.Scan(&updated, &synced); err != nil {
+				_ = existing.Close()
+				return err
+			}
+			t := effectiveResourceTime(updated, synced)
+			if t.IsZero() || !misroutedTime.After(t) {
+				shouldPromote = false
+			}
+		}
+		if err := existing.Err(); err != nil {
+			_ = existing.Close()
+			return err
+		}
+		if err := existing.Close(); err != nil {
+			return err
+		}
+
+		if shouldPromote {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(r.data), &obj); err != nil {
+				return fmt.Errorf("unmarshaling misrouted capability request %s: %w", r.id, err)
+			}
+			normalized, err := normalizeCapabilityRequest(ctx, conn, obj, json.RawMessage(r.data))
+			if err != nil {
+				return fmt.Errorf("normalizing misrouted capability request %s: %w", r.id, err)
+			}
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO resources (scope_environment, scope_account, id, resource_type, data, synced_at, updated_at)
+				VALUES (?, ?, ?, 'capability_requests', ?, ?, ?)
+				ON CONFLICT(scope_environment, scope_account, resource_type, id) DO UPDATE SET
+					data = excluded.data,
+					synced_at = excluded.synced_at,
+					updated_at = excluded.updated_at`,
+				r.scope.Environment, r.scope.Account, r.id, string(normalized), r.syncedAt, r.updatedAt,
+			); err != nil {
+				return fmt.Errorf("upserting migrated capability request %s: %w", r.id, err)
+			}
+			if err := indexScopedResource(ctx, conn, r.scope, "capability_requests", r.id, string(normalized)); err != nil {
+				return fmt.Errorf("indexing migrated capability request %s: %w", r.id, err)
+			}
+			if owner, _ := obj["accounts_id"].(string); owner != "" {
+				if _, err := conn.ExecContext(ctx, `
+					INSERT INTO "capability_requests" ("scope_environment", "scope_account", "id", "accounts_id", "data", "synced_at", "parent_id")
+					VALUES (?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT("scope_environment", "scope_account", "id") DO UPDATE SET
+						"accounts_id" = excluded."accounts_id",
+						"data" = excluded."data",
+						"synced_at" = excluded."synced_at",
+						"parent_id" = excluded."parent_id"`,
+					r.scope.Environment, r.scope.Account, r.id, owner, string(normalized), r.syncedAt, lookupFieldValue(obj, "parent_id"),
+				); err != nil {
+					return fmt.Errorf("upserting typed capability request %s: %w", r.id, err)
+				}
+			} else if _, err := conn.ExecContext(ctx, `DELETE FROM capability_requests
+				WHERE scope_environment = ? AND scope_account = ? AND id = ?`, r.scope.Environment, r.scope.Account, r.id); err != nil {
+				return fmt.Errorf("removing superseded typed capability request %s: %w", r.id, err)
+			}
+		}
+
+		if err := deleteFTSRows(ctx, conn, r.scope, r.resourceType, r.id); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx,
+			`DELETE FROM resources WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?`,
+			r.scope.Environment, r.scope.Account, r.resourceType, r.id,
+		); err != nil {
+			return fmt.Errorf("deleting misrouted capability request %s/%s: %w", r.resourceType, r.id, err)
+		}
+	}
+
+	for _, stmt := range []struct {
+		table string
+		query string
+	}{
+		{"charges", `DELETE FROM "charges" WHERE ` + misroutedChargesPredicate},
+		{"payouts", `DELETE FROM "payouts" WHERE ` + misroutedPayoutsPredicate},
+	} {
+		if _, err := conn.ExecContext(ctx, stmt.query); err != nil {
+			return fmt.Errorf("cleaning misrouted capability requests from %s: %w", stmt.table, err)
+		}
+	}
+	return nil
+}
+
+// scopedFTSRowID is the preferred (not necessarily unique) index slot.
 func scopedFTSRowID(scope Scope, resourceType, id string) int64 {
 	return ftsRowID(scope.Environment+"\x00"+scope.Account+"\x00"+resourceType, id)
 }
@@ -1264,23 +1447,37 @@ func (s *Store) upsertGenericResourceTx(tx *sql.Tx, resourceType, id string, dat
 		return err
 	}
 
-	ftsRowid := scopedFTSRowID(s.scope, resourceType, id)
-	// Use explicit rowid for FTS5 compatibility with modernc.org/sqlite.
-	// Standard DELETE WHERE column=? may not work on FTS5 virtual tables.
-	if _, err = tx.Exec(`DELETE FROM resources_fts WHERE rowid = ?`, ftsRowid); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: FTS index cleanup failed: %v\n", err)
-	}
-
-	if _, err = tx.Exec(
-		`INSERT INTO resources_fts (rowid, scope_environment, scope_account, id, resource_type, content)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		ftsRowid, s.scope.Environment, s.scope.Account, id, resourceType, string(data),
-	); err != nil {
-		// FTS insert failure is non-fatal
+	if err := indexScopedResource(context.Background(), tx, s.scope, resourceType, id, string(data)); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: FTS index update failed: %v\n", err)
 	}
 
 	return nil
+}
+
+// Start at the legacy rowid for compatibility; probe past other identities
+// rather than replacing a different resource whose hash happens to match.
+func indexScopedResource(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, scope Scope, resourceType, id, data string) error {
+	if err := deleteFTSRows(ctx, q, scope, resourceType, id); err != nil {
+		return err
+	}
+	for rid := scopedFTSRowID(scope, resourceType, id); ; rid++ {
+		var same bool
+		err := q.QueryRowContext(ctx, `SELECT scope_environment = ? AND scope_account = ? AND resource_type = ? AND id = ?
+			FROM resources_fts WHERE rowid = ?`, scope.Environment, scope.Account, resourceType, id, rid).Scan(&same)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil && !same {
+			continue
+		}
+		_, err = q.ExecContext(ctx, `INSERT OR REPLACE INTO resources_fts
+			(rowid, scope_environment, scope_account, id, resource_type, content) VALUES (?, ?, ?, ?, ?, ?)`,
+			rid, scope.Environment, scope.Account, id, resourceType, data)
+		return err
+	}
 }
 
 func (s *Store) Upsert(resourceType, id string, data json.RawMessage) error {
@@ -1323,10 +1520,93 @@ func (s *Store) List(resourceType string, limit int) ([]json.RawMessage, error) 
 	if limit <= 0 {
 		limit = -1
 	}
-	rows, err := s.db.Query(
+	return collectResourceRows(s.db.Query(
 		`SELECT data FROM resources WHERE scope_environment = ? AND scope_account = ? AND resource_type = ? ORDER BY updated_at DESC LIMIT ?`,
 		s.scope.Environment, s.scope.Account, resourceType, limit,
-	)
+	))
+}
+
+// ListAccountCapabilityRequests returns every stored capability request owned
+// by accountID, including legacy capability-requests writes. Pick the latest
+// stored copy before applying ownership so a superseded row cannot make the
+// same request visible under two accounts.
+func (s *Store) ListAccountCapabilityRequests(accountID string) ([]json.RawMessage, error) {
+	rows, err := s.db.Query(`
+		SELECT id, updated_at, synced_at,
+			CASE resource_type WHEN 'capability_requests' THEN 0 ELSE 1 END,
+			CASE WHEN NOT json_valid(data) THEN NULL
+				WHEN coalesce(nullif(data ->> '$.accounts_id', ''), nullif(data ->> '$.account_id', ''), data ->> '$.parent_id') = ?
+				THEN data END
+		FROM resources WHERE scope_environment = ? AND scope_account = ?
+		  AND resource_type IN ('capability_requests', 'capability-requests')
+		  AND json_valid(data)`, accountID, s.scope.Environment, s.scope.Account)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	type version struct {
+		id        string
+		updatedAt time.Time
+		priority  int
+		data      []byte // nil when this copy belongs to another account
+	}
+	var versions []version
+	for rows.Next() {
+		var v version
+		var updatedAt, syncedAt any
+		if err := rows.Scan(&v.id, &updatedAt, &syncedAt, &v.priority, &v.data); err != nil {
+			return nil, err
+		}
+		v.updatedAt = effectiveResourceTime(updatedAt, syncedAt)
+		versions = append(versions, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// The DATETIME column retains the writer's local offset. Sort the
+	// decoded instants, not SQLite's text, before picking one copy per ID.
+	slices.SortFunc(versions, func(a, b version) int {
+		return cmp.Or(b.updatedAt.Compare(a.updatedAt), cmp.Compare(a.id, b.id), cmp.Compare(a.priority, b.priority))
+	})
+	seen := make(map[string]bool)
+	var results []json.RawMessage
+	for _, v := range versions {
+		if seen[v.id] {
+			continue
+		}
+		seen[v.id] = true
+		if v.data != nil {
+			results = append(results, v.data)
+		}
+	}
+	return results, nil
+}
+
+func effectiveResourceTime(updated, synced any) time.Time {
+	if t, err := resourceUpdateTime(updated); err == nil && !t.IsZero() {
+		return t
+	}
+	t, _ := resourceUpdateTime(synced)
+	return t
+}
+
+func resourceUpdateTime(value any) (time.Time, error) {
+	switch v := value.(type) {
+	case time.Time:
+		return v, nil
+	case string:
+		// The driver returns the raw Go timestamp for zone names it can't
+		// parse (e.g. Kathmandu's "+0545"). The numeric offset is sufficient.
+		if fields := strings.Fields(v); len(fields) >= 3 {
+			return time.Parse("2006-01-02 15:04:05 -0700", strings.Join(fields[:3], " "))
+		}
+	}
+	return time.Time{}, fmt.Errorf("invalid resources.updated_at: %v", value)
+}
+
+func collectResourceRows(rows *sql.Rows, err error) ([]json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -1546,19 +1826,39 @@ func (s *Store) UpsertAccounts(data json.RawMessage) error {
 	return tx.Commit()
 }
 
+// Sync supplies parent_id, while live responses identify the same owner as
+// account_id. Normalize before writing either projection (including FTS).
+func normalizeCapabilityRequest(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, obj map[string]any, data json.RawMessage) (json.RawMessage, error) {
+	var owner string
+	for _, key := range []string{"accounts_id", "account_id", "parent_id"} {
+		if id, ok := lookupFieldValue(obj, key).(string); ok && id != "" {
+			owner = id
+			break
+		}
+	}
+	if owner == "" {
+		obj["accounts_id"] = nil // An unknown owner cannot satisfy the typed table's NOT NULL constraint.
+		return data, nil
+	}
+	obj["accounts_id"] = owner
+	if parent, _ := obj["parent_id"].(string); parent != "" {
+		return data, nil
+	}
+	obj["parent_id"] = owner
+	// Patch only parent_id; re-encoding obj would round large JSON numbers.
+	var normalized []byte
+	err := q.QueryRowContext(ctx, `SELECT json_set(?, '$.parent_id', ?)`, string(data), owner).Scan(&normalized)
+	return normalized, err
+}
+
 // upsertCapabilityRequestsTx writes the typed-table portion of a capability_requests upsert
 // inside an existing transaction. The caller is responsible for the generic
 // resources insert (via upsertGenericResourceTx) and for committing the tx.
 // Splitting this out lets UpsertBatch dispatch typed inserts per item without
 // opening a per-item transaction.
 func (s *Store) upsertCapabilityRequestsTx(tx *sql.Tx, id string, obj map[string]any, data json.RawMessage) error {
-	// Dependent-synced under accounts: items carry parent_id (the owning
-	// account), not accounts_id. Fall back so the NOT NULL FK is satisfied and
-	// the row lands in the typed table, not only the generic resources table.
-	accountsID := lookupFieldValue(obj, "accounts_id")
-	if accountsID == nil {
-		accountsID = lookupFieldValue(obj, "parent_id")
-	}
 	if _, err := tx.Exec(
 		`INSERT INTO "capability_requests" ("scope_environment", "scope_account", "id", "accounts_id", "data", "synced_at", "parent_id")
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1566,7 +1866,7 @@ func (s *Store) upsertCapabilityRequestsTx(tx *sql.Tx, id string, obj map[string
 		s.scope.Environment,
 		s.scope.Account,
 		id,
-		accountsID,
+		obj["accounts_id"],
 		string(data),
 		time.Now(),
 		lookupFieldValue(obj, "parent_id"),
@@ -1597,6 +1897,10 @@ func (s *Store) UpsertCapabilityRequests(data json.RawMessage) error {
 	}
 	defer tx.Rollback()
 
+	data, err = normalizeCapabilityRequest(context.Background(), tx, obj, data)
+	if err != nil {
+		return err
+	}
 	if err := s.upsertGenericResourceTx(tx, "capability_requests", id, data); err != nil {
 		return err
 	}
@@ -3614,13 +3918,59 @@ var resourceIDFieldOverrides = map[string]string{
 // field and upsert on names — see #1394.
 var genericIDFieldFallbacks = []string{"id", "ID", "gid", "sid", "uid", "uuid", "guid", "name", "slug", "key", "code"}
 
-// UpsertBatch inserts or replaces multiple records in a single transaction
-// and returns (stored, extractFailures, err). stored counts rows landed in
-// the generic resources table; extractFailures counts items that survived
-// JSON unmarshal but had no extractable primary key (templated IDField AND
-// generic fallback both missed). callers (sync.go.tmpl) compare these
-// against len(items) to emit the per-item primary_key_unresolved warning
-// and the F4b stored_count_zero_after_extraction probe.
+func extractBatchItemID(resourceType string, obj map[string]any) string {
+	if override, ok := resourceIDFieldOverrides[resourceType]; ok && override != "" {
+		if v := lookupFieldValue(obj, override); v != nil {
+			s := fmt.Sprintf("%v", v)
+			if s != "" && s != "<nil>" {
+				return s
+			}
+		}
+	}
+	for _, key := range genericIDFieldFallbacks {
+		if v := lookupFieldValue(obj, key); v != nil {
+			s := fmt.Sprintf("%v", v)
+			if s != "" && s != "<nil>" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// HasExtractableID reports whether item is a JSON object with a primary key
+// field recognized by UpsertBatch for resourceType.
+func HasExtractableID(resourceType string, item json.RawMessage) bool {
+	var obj map[string]any
+	if err := json.Unmarshal(item, &obj); err != nil {
+		return false
+	}
+	return extractBatchItemID(resourceType, obj) != ""
+}
+
+// UpsertBatchResult counts what one UpsertBatchWithStats call did with its items.
+type UpsertBatchResult struct {
+	// Stored counts rows landed in the generic resources table.
+	Stored int
+	// ExtractFailures counts JSON objects with no extractable primary key.
+	ExtractFailures int
+	// TypedFailures counts stored rows whose typed-table insert failed, so
+	// readers of the typed table (analytics, dependent sync) cannot see them.
+	TypedFailures int
+}
+
+// UpsertBatch is UpsertBatchWithStats for callers that only need
+// (stored, extractFailures, err).
+func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, int, error) {
+	result, err := s.UpsertBatchWithStats(resourceType, items)
+	return result.Stored, result.ExtractFailures, err
+}
+
+// UpsertBatchWithStats inserts or replaces multiple records in a single
+// transaction. callers (sync.go.tmpl) compare the result against len(items)
+// to emit the per-item primary_key_unresolved warning and the F4b
+// stored_count_zero_after_extraction probe, and refuse to certify a sync as
+// complete when a typed-table insert failed.
 //
 // For resource types that have a domain-specific typed table, the per-item
 // generic insert is followed by a dispatch to the matching upsert<Pascal>Tx
@@ -3633,18 +3983,20 @@ var genericIDFieldFallbacks = []string{"id", "ID", "gid", "sid", "uid", "uuid", 
 // didn't populate the parent path placeholder) rolls back only that typed
 // upsert. The generic resources row inserted just above it survives the
 // rollback, so successful API fetches never strand in memory because one
-// downstream typed table is misconfigured. Failures are surfaced via a
-// trailing stderr warning rather than aborting the batch.
-func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, int, error) {
+// downstream typed table is misconfigured. Failures are counted in the
+// result and surfaced via a trailing stderr warning rather than aborting
+// the batch.
+func (s *Store) UpsertBatchWithStats(resourceType string, items []json.RawMessage) (UpsertBatchResult, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	var result UpsertBatchResult
 	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, 0, fmt.Errorf("starting batch transaction: %w", err)
+		return result, fmt.Errorf("starting batch transaction: %w", err)
 	}
 	defer tx.Rollback()
 
-	var stored, skippedCount, extractFailures, typedFailures int
+	var skippedCount int
 	for i, item := range items {
 		var obj map[string]any
 		if err := json.Unmarshal(item, &obj); err != nil {
@@ -3655,43 +4007,30 @@ func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, 
 		// the override is empty OR the override field is absent on this
 		// particular item (response shape mismatches happen even when the
 		// spec declares x-resource-id).
-		var id string
-		if override, ok := resourceIDFieldOverrides[resourceType]; ok && override != "" {
-			if v := lookupFieldValue(obj, override); v != nil {
-				s := fmt.Sprintf("%v", v)
-				if s != "" && s != "<nil>" {
-					id = s
-				}
-			}
-		}
-		if id == "" {
-			for _, key := range genericIDFieldFallbacks {
-				if v := lookupFieldValue(obj, key); v != nil {
-					s := fmt.Sprintf("%v", v)
-					if s != "" && s != "<nil>" {
-						id = s
-						break
-					}
-				}
-			}
-		}
+		id := extractBatchItemID(resourceType, obj)
 		if id == "" {
 			skippedCount++
-			extractFailures++
+			result.ExtractFailures++
 			continue
 		}
 
+		if resourceType == "capability_requests" {
+			item, err = normalizeCapabilityRequest(context.Background(), tx, obj, item)
+			if err != nil {
+				return result, fmt.Errorf("normalizing capability request %s: %w", id, err)
+			}
+		}
 		if err := s.upsertGenericResourceTx(tx, resourceType, id, item); err != nil {
 			// Return the running stored count rather than zero so callers
 			// inspecting partial progress on failure see what already
 			// landed in earlier loop iterations.
-			return stored, extractFailures, fmt.Errorf("upserting %s/%s: %w", resourceType, id, err)
+			return result, fmt.Errorf("upserting %s/%s: %w", resourceType, id, err)
 		}
-		stored++
+		result.Stored++
 
 		savepoint := fmt.Sprintf("pp_typed_%d", i)
 		if _, err := tx.Exec("SAVEPOINT " + savepoint); err != nil {
-			return stored, extractFailures, fmt.Errorf("savepoint begin for %s/%s: %w", resourceType, id, err)
+			return result, fmt.Errorf("savepoint begin for %s/%s: %w", resourceType, id, err)
 		}
 
 		var typedErr error
@@ -3776,16 +4115,16 @@ func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, 
 
 		if typedErr != nil {
 			if _, rbErr := tx.Exec("ROLLBACK TO SAVEPOINT " + savepoint); rbErr != nil {
-				return stored, extractFailures, fmt.Errorf("rollback to savepoint for %s/%s (typed err: %w): %w", resourceType, id, typedErr, rbErr)
+				return result, fmt.Errorf("rollback to savepoint for %s/%s (typed err: %w): %w", resourceType, id, typedErr, rbErr)
 			}
 			if _, relErr := tx.Exec("RELEASE SAVEPOINT " + savepoint); relErr != nil {
-				return stored, extractFailures, fmt.Errorf("release savepoint after rollback for %s/%s: %w", resourceType, id, relErr)
+				return result, fmt.Errorf("release savepoint after rollback for %s/%s: %w", resourceType, id, relErr)
 			}
-			typedFailures++
+			result.TypedFailures++
 			continue
 		}
 		if _, err := tx.Exec("RELEASE SAVEPOINT " + savepoint); err != nil {
-			return stored, extractFailures, fmt.Errorf("release savepoint for %s/%s: %w", resourceType, id, err)
+			return result, fmt.Errorf("release savepoint for %s/%s: %w", resourceType, id, err)
 		}
 	}
 
@@ -3796,38 +4135,82 @@ func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, 
 	}
 	// Surface typed-table failures without aborting the batch. Generic rows
 	// already committed; only the typed projection failed.
-	if typedFailures > 0 {
-		fmt.Fprintf(os.Stderr, "warning: %d/%d %s items: typed-table upsert failed; generic resources rows preserved\n", typedFailures, len(items), resourceType)
+	if result.TypedFailures > 0 {
+		fmt.Fprintf(os.Stderr, "warning: %d/%d %s items: typed-table upsert failed; generic resources rows preserved\n", result.TypedFailures, len(items), resourceType)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, extractFailures, err
+		return UpsertBatchResult{ExtractFailures: result.ExtractFailures}, err
 	}
-	return stored, extractFailures, nil
+	return result, nil
+}
+
+type SyncStatus string
+
+const (
+	SyncStatusComplete    SyncStatus = "complete"
+	SyncStatusIncomplete  SyncStatus = "incomplete"
+	SyncStatusCapped      SyncStatus = "capped"
+	SyncStatusDenied      SyncStatus = "denied"
+	SyncStatusError       SyncStatus = "error"
+	SyncStatusUnknown     SyncStatus = "unknown"
+	SyncStatusNeverSynced SyncStatus = "never_synced"
+)
+
+func syncDetail(detail string) string {
+	if detail == "" {
+		return ""
+	}
+	text, _ := cliutil.TruncateUTF8(cliutil.RedactCredentials(detail), 512)
+	return text
 }
 
 func (s *Store) SaveSyncState(resourceType, cursor string, count int) error {
+	if cursor != "" {
+		return s.SaveSyncResult(resourceType, cursor, count, SyncStatusIncomplete, "resumable_cursor", "")
+	}
+	return s.SaveSyncResult(resourceType, cursor, count, SyncStatusComplete, "", "")
+}
+
+func (s *Store) SaveSyncResult(resourceType, cursor string, count int, status SyncStatus, reason, detail string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err := s.db.Exec(
-		`INSERT INTO sync_state (scope_environment, scope_account, resource_type, last_cursor, last_synced_at, total_count)
-		 VALUES (?, ?, ?, ?, ?, ?)
+		`INSERT INTO sync_state (scope_environment, scope_account, resource_type, last_cursor, last_synced_at, total_count, sync_status, status_reason, error_detail)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(scope_environment, scope_account, resource_type) DO UPDATE SET last_cursor = excluded.last_cursor,
-		 last_synced_at = excluded.last_synced_at, total_count = excluded.total_count`,
-		s.scope.Environment, s.scope.Account, resourceType, cursor, time.Now(), count,
+		 last_synced_at = excluded.last_synced_at, total_count = excluded.total_count,
+		 sync_status = excluded.sync_status, status_reason = excluded.status_reason, error_detail = excluded.error_detail`,
+		s.scope.Environment, s.scope.Account, resourceType, cursor, time.Now().UTC(), count, status, reason, syncDetail(detail),
 	)
 	return err
 }
 
+func (s *Store) RecordSyncFailure(resourceType string, status SyncStatus, reason, detail string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.Exec(
+		`INSERT INTO sync_state (scope_environment, scope_account, resource_type, last_cursor, sync_status, status_reason, error_detail)
+		 VALUES (?, ?, ?, '', ?, ?, ?)
+		 ON CONFLICT(scope_environment, scope_account, resource_type) DO UPDATE SET
+		 sync_status = excluded.sync_status, status_reason = excluded.status_reason, error_detail = excluded.error_detail`,
+		s.scope.Environment, s.scope.Account, resourceType, status, reason, syncDetail(detail))
+	return err
+}
+
+func (s *Store) ClearSyncCursor(resourceType string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.db.Exec(
+		`UPDATE sync_state SET last_cursor = '', sync_status = ?, status_reason = 'in_progress', error_detail = ''
+		 WHERE scope_environment = ? AND scope_account = ? AND resource_type = ?`,
+		SyncStatusIncomplete, s.scope.Environment, s.scope.Account, resourceType)
+	return err
+}
+
 func (s *Store) GetSyncState(resourceType string) (cursor string, lastSynced time.Time, count int, err error) {
-	err = s.db.QueryRow(
-		`SELECT last_cursor, last_synced_at, total_count FROM sync_state WHERE scope_environment = ? AND scope_account = ? AND resource_type = ?`,
-		s.scope.Environment, s.scope.Account, resourceType,
-	).Scan(&cursor, &lastSynced, &count)
-	if err == sql.ErrNoRows {
-		return "", time.Time{}, 0, nil
-	}
-	return
+	state, err := s.GetSyncStateRecord(resourceType)
+	return state.LastCursor, state.LastSyncedAt.Time, state.TotalCount, err
 }
 
 // ListIDs returns all IDs from a resource's domain table, or from the generic
@@ -3982,12 +4365,46 @@ type SyncState struct {
 	ResourceType string
 	TotalCount   int
 	LastSyncedAt sql.NullTime
+	LastCursor   string
+	Status       SyncStatus
+	Reason       string
+	ErrorDetail  string
+}
+
+const selectSyncState = `SELECT resource_type, COALESCE(total_count, 0), last_synced_at,
+	COALESCE(last_cursor, ''), sync_status, status_reason, error_detail
+	FROM sync_state WHERE scope_environment = ? AND scope_account = ?`
+
+func scanSyncState(row interface{ Scan(...any) error }) (SyncState, error) {
+	var state SyncState
+	err := row.Scan(&state.ResourceType, &state.TotalCount, &state.LastSyncedAt, &state.LastCursor, &state.Status, &state.Reason, &state.ErrorDetail)
+	if err != nil || state.Status != "" {
+		return state, err
+	}
+	// Before v5 even capped syncs cleared the cursor.
+	switch {
+	case state.LastCursor != "":
+		state.Status, state.Reason = SyncStatusIncomplete, "resumable_cursor"
+	case state.LastSyncedAt.Valid:
+		state.Status, state.Reason = SyncStatusUnknown, "legacy_sync_state_unknown"
+	default:
+		state.Status, state.Reason = SyncStatusNeverSynced, "never_synced"
+	}
+	return state, nil
+}
+
+func (s *Store) GetSyncStateRecord(resourceType string) (SyncState, error) {
+	state, err := scanSyncState(s.db.QueryRow(selectSyncState+` AND resource_type = ?`, s.scope.Environment, s.scope.Account, resourceType))
+	if errors.Is(err, sql.ErrNoRows) {
+		return SyncState{ResourceType: resourceType, Status: SyncStatusNeverSynced, Reason: "never_synced"}, nil
+	}
+	return state, err
 }
 
 // SyncStates lists the sync checkpoints recorded in the store's scope.
 func (s *Store) SyncStates() ([]SyncState, error) {
 	rows, err := s.db.Query(
-		`SELECT resource_type, COALESCE(total_count, 0), last_synced_at FROM sync_state WHERE scope_environment = ? AND scope_account = ? ORDER BY resource_type`,
+		selectSyncState+` ORDER BY resource_type`,
 		s.scope.Environment, s.scope.Account,
 	)
 	if err != nil {
@@ -3996,8 +4413,8 @@ func (s *Store) SyncStates() ([]SyncState, error) {
 	defer rows.Close()
 	var states []SyncState
 	for rows.Next() {
-		var state SyncState
-		if err := rows.Scan(&state.ResourceType, &state.TotalCount, &state.LastSyncedAt); err != nil {
+		state, err := scanSyncState(rows)
+		if err != nil {
 			return nil, err
 		}
 		states = append(states, state)

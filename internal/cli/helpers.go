@@ -260,7 +260,7 @@ func syncErrorJSON(resource, parent string, err error) string {
 		Event:    "sync_error",
 		Resource: resource,
 		Parent:   parent,
-		Error:    err.Error(),
+		Error:    cliutil.RedactCredentials(err.Error()),
 	}
 	var apiErr *client.APIError
 	if errors.As(err, &apiErr) {
@@ -507,7 +507,7 @@ func writeAPIErrorEnvelope(flags *rootFlags, err error, code int) {
 		out = os.Stdout
 	}
 	_ = json.NewEncoder(out).Encode(map[string]any{
-		"error": err.Error(),
+		"error": cliutil.RedactCredentials(err.Error()),
 		"code":  code,
 	})
 }
@@ -534,7 +534,7 @@ func classifyAPIError(err error, flags *rootFlags) error {
 			"\n      Run 'straddle doctor' to check auth status."+
 			"\n      Response: "+cliutil.SanitizeErrorBody(msg), err))
 	case strings.Contains(msg, "HTTP 401"):
-		return authErr(fmt.Errorf("%w\nhint: check your token. Set it with: straddle auth set-token <token>"+
+		return authErr(fmt.Errorf("%w\nhint: check your token. Set it with: straddle auth set-token --stdin"+
 			"\n      or: export STRADDLE_API_KEY=<your-token>"+
 			"\n      Get a key at: https://dashboard.straddle.com"+
 			"\n      Run 'straddle doctor' to check auth status.", err))

@@ -25,9 +25,10 @@ type expiringPaykey struct {
 }
 
 type expiringResult struct {
-	WindowDays int              `json:"window_days"`
-	Count      int              `json:"count"`
-	Paykeys    []expiringPaykey `json:"paykeys"`
+	WindowDays int                 `json:"window_days"`
+	Count      int                 `json:"count"`
+	Paykeys    []expiringPaykey    `json:"paykeys"`
+	Provenance analyticsProvenance `json:"provenance"`
 }
 
 var expiringReasonRank = map[string]int{"expired": 0, "expiring": 1, "blocked_recoverable": 2}
@@ -102,11 +103,16 @@ func newExpiringCmd(flags *rootFlags) *cobra.Command {
 				return out[i].DaysToExpiry < out[j].DaysToExpiry
 			})
 
-			result := expiringResult{WindowDays: days, Count: len(out), Paykeys: out}
+			prov, err := loadAnalyticsProvenance(cmd, flags, db, "paykeys")
+			if err != nil {
+				return err
+			}
+			result := expiringResult{WindowDays: days, Count: len(out), Paykeys: out, Provenance: prov}
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
+			prov.print(w, dbPath)
 			if len(out) == 0 {
 				fmt.Fprintln(w, "No expiring, expired, or recoverable-blocked paykeys.")
 				return nil

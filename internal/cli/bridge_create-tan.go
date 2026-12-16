@@ -21,6 +21,7 @@ func newBridgeCreateTanCmd(flags *rootFlags) *cobra.Command {
 	var bodyRoutingNumber string
 	var bodyTan string
 	var stdinBody bool
+	hdr := &requestHeaderFlags{}
 
 	cmd := &cobra.Command{
 		Use:         "create-tan",
@@ -28,6 +29,10 @@ func newBridgeCreateTanCmd(flags *rootFlags) *cobra.Command {
 		Example:     "  straddle bridge create-tan --account-type checking",
 		Annotations: map[string]string{"straddle:endpoint": "bridge.create-tan", "straddle:method": "POST", "straddle:path": "/v1/bridge/tan", "straddle:contract": "internal"},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			headers, err := hdr.headers(cmd)
+			if err != nil {
+				return err
+			}
 			if !stdinBody {
 				if !cmd.Flags().Changed("account-type") {
 					return fmt.Errorf("required flag \"%s\" not set", "account-type")
@@ -97,7 +102,7 @@ func newBridgeCreateTanCmd(flags *rootFlags) *cobra.Command {
 					body["tan"] = bodyTan
 				}
 			}
-			data, statusCode, err := c.PostWithParams(path, params, body)
+			data, statusCode, err := c.PostWithParamsAndHeaders(path, params, body, headers)
 			if err != nil {
 				return classifyAPIError(err, flags)
 			}
@@ -234,6 +239,7 @@ func newBridgeCreateTanCmd(flags *rootFlags) *cobra.Command {
 	cmd.Flags().StringVar(&bodyRoutingNumber, "routing-number", "", "Bank routing number.")
 	cmd.Flags().StringVar(&bodyTan, "tan", "", "Tokenized account number.")
 	cmd.Flags().BoolVar(&stdinBody, "stdin", false, "Read request body as JSON from stdin")
+	hdr.register(cmd)
 
 	return cmd
 }

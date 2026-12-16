@@ -131,7 +131,7 @@ Manage beneficial owners, control persons, and signers for KYC/KYB.
 
 These are the command families that make this repo more than a direct API wrapper.
 
-- `doctor` — checks config, auth, environment variables, store access, and platform state.
+- `doctor` — checks config, auth presence, environment variables, API reachability, store access, and platform state, and reports a `STRADDLE_BASE_URL` override that conflicts with `STRADDLE_ENVIRONMENT`. `--verify-auth` verifies the key with live read-only requests and reports `charges`, `payouts`, and `embed` capabilities; `--fail-on error|stale|warn` sets the exit gate.
 - `sync` — pulls API data into the local SQLite store for offline search and analysis.
 - `search` — full-text search over synced data, or API search when the resource supports it.
 - `payments` — unified view across charges and payouts for searching/filtering payment activity.
@@ -142,6 +142,7 @@ These are the command families that make this repo more than a direct API wrappe
 - `expiring` — show paykeys nearing expiry or blocked-but-unblockable.
 - `cashflow` — aggregate money in vs money out over time with daily or weekly buckets.
 - `sandbox` — print deterministic sandbox outcomes and test bank details.
+- `sandbox seed` — create idempotent Sandbox fixtures (customers, paykeys, charges, a payout) keyed by `--seed-key`; refuses any destination other than Sandbox or loopback.
 - `setup` — set the integration type that controls `Straddle-Account-Id` scoping.
 - `use-account` — set or clear the current embedded account for platform calls.
 - `sql`: run read-only queries against an in-memory snapshot of the local SQLite database for the active scope. See `straddle sql --help` for the accepted query shape.
@@ -149,8 +150,9 @@ These are the command families that make this repo more than a direct API wrappe
 - `auth` — manage saved authentication state.
 - `profile` — save, load, list, show, and delete local CLI profiles.
 - `feedback` — collect or list feedback records.
-- `tail` — stream or inspect recent event output.
+- `tail` — poll a syncable resource endpoint and emit records as NDJSON; use `events tail` for webhook events.
 - `events tail` — read notifications from the dashboard's polling endpoint (not the Straddle API): print in order, commit only what was shown or forwarded, optionally forward to a local URL (`internal/cli/events_tail.go`).
+- `webhook fire` — send signed Straddle webhook events (standard or FIFO format) to a receiver URL and check each answer, optionally including a redelivery and a tampered signature; reads the secret from `STRADDLE_WEBHOOK_SECRET` or stdin and never prints it; refuses plain HTTP except to loopback (`internal/cli/webhook.go`).
 - `workflow` / `workflow archive` / `workflow status` — channel/workflow helpers.
 - `api` - inspect API capabilities, browse hidden interfaces, and call raw API paths.
 - `import` — import data from a JSONL file via API create/upsert calls.

@@ -10,7 +10,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -118,6 +121,185 @@ func openStraddleStore(cmd *cobra.Command, dbPath string) (*store.Store, error) 
 		return nil, fmt.Errorf("opening local database: %w\nRun 'straddle sync' first.", err)
 	}
 	return db, nil
+}
+
+type analyticsScope struct {
+	Profile         *string `json:"profile"`
+	Environment     *string `json:"environment"`
+	IntegrationType *string `json:"integration_type"`
+	ActingAccount   *string `json:"acting_account"`
+}
+
+type analyticsResourceSync struct {
+	Resource     string           `json:"resource"`
+	LastSyncedAt *string          `json:"last_synced_at"`
+	Status       store.SyncStatus `json:"status"`
+	Complete     bool             `json:"complete"`
+	TotalCount   int              `json:"total_count"`
+	Reason       string           `json:"reason,omitempty"`
+	Detail       string           `json:"detail,omitempty"`
+}
+
+type analyticsProvenance struct {
+	Source              string                  `json:"source"`
+	Scope               analyticsScope          `json:"scope"`
+	Complete            bool                    `json:"complete"`
+	IncompleteReasons   []string                `json:"incomplete_reasons,omitempty"`
+	Resources           []analyticsResourceSync `json:"resources"`
+	DependentErrors     []analyticsResourceSync `json:"dependent_errors,omitempty"`
+	HiddenLegacyRecords int                     `json:"hidden_legacy_records,omitempty"`
+	Warnings            []string                `json:"warnings,omitempty"`
+}
+
+func loadAnalyticsProvenance(cmd *cobra.Command, flags *rootFlags, db *store.Store, resources ...string) (analyticsProvenance, error) {
+	var p analyticsProvenance
+	platform, err := platformContext(cmd.Context())
+	if err != nil {
+		return p, err
+	}
+	scope := db.Scope()
+	p.Source = "local"
+	p.Scope.Environment = &scope.Environment
+	if flags.profileName != "" {
+		p.Scope.Profile = &flags.profileName
+	}
+	if platform.IntegrationType != "" {
+		p.Scope.IntegrationType = &platform.IntegrationType
+	}
+	if scope.Account != "" {
+		p.Scope.ActingAccount = &scope.Account
+	}
+	p.HiddenLegacyRecords, err = db.HiddenLegacyCount()
+	if err != nil {
+		return p, fmt.Errorf("counting hidden legacy records: %w", err)
+	}
+	if p.HiddenLegacyRecords > 0 {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("Excluded %d hidden legacy records from before account scoping.", p.HiddenLegacyRecords))
+	}
+	states, err := db.SyncStates()
+	if err != nil {
+		return p, fmt.Errorf("reading sync history: %w", err)
+	}
+	byName := make(map[string]store.SyncState, len(states))
+	for _, state := range states {
+		if state.ResourceType == "funding-events" {
+			state.ResourceType = "funding_events"
+		}
+		old, ok := byName[state.ResourceType]
+		// A failed first attempt has no timestamp to compare with the other alias.
+		if !ok || preferSyncState(state, old) {
+			byName[state.ResourceType] = state
+		}
+	}
+	for _, name := range resources {
+		state, ok := byName[name]
+		if !ok {
+			state = store.SyncState{ResourceType: name, Status: store.SyncStatusNeverSynced, Reason: "never_synced"}
+		}
+		p.Resources = append(p.Resources, p.resourceSync(state))
+	}
+	for _, dep := range dependentResourceDefs() {
+		if state, ok := byName[dep.Name]; ok && state.Status != store.SyncStatusComplete {
+			p.DependentErrors = append(p.DependentErrors, p.resourceSync(state))
+		}
+	}
+	p.Complete = len(p.IncompleteReasons) == 0
+	return p, nil
+}
+
+func preferSyncState(candidate, previous store.SyncState) bool {
+	a, b := candidate.LastSyncedAt, previous.LastSyncedAt
+	if a.Valid && b.Valid && !a.Time.Equal(b.Time) {
+		return a.Time.After(b.Time)
+	}
+	return previous.Status == store.SyncStatusComplete && candidate.Status != store.SyncStatusComplete
+}
+
+func (p *analyticsProvenance) resourceSync(state store.SyncState) analyticsResourceSync {
+	r := analyticsResourceSync{Resource: state.ResourceType, Status: state.Status, Complete: state.Status == store.SyncStatusComplete,
+		TotalCount: state.TotalCount, Reason: state.Reason, Detail: state.ErrorDetail}
+	if state.LastSyncedAt.Valid {
+		stamp := state.LastSyncedAt.Time.UTC().Format(time.RFC3339)
+		r.LastSyncedAt = &stamp
+	}
+	if !r.Complete {
+		reason := string(r.Status)
+		if r.Reason != "" {
+			reason = r.Reason
+		}
+		p.IncompleteReasons = append(p.IncompleteReasons, r.Resource+": "+reason)
+		if r.Status == store.SyncStatusNeverSynced {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("No sync recorded for %s.", r.Resource))
+		} else {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s sync: %s (%s).", r.Resource, r.Status, reason))
+		}
+	}
+	return r
+}
+
+// print writes the human provenance block. dbPath is the report's --db value
+// ("" for the default database); the refresh hint repeats it.
+func (p analyticsProvenance) print(w io.Writer, dbPath string) {
+	value := func(s *string) string {
+		if s == nil {
+			return "none"
+		}
+		return *s
+	}
+	fmt.Fprintf(w, "Local scope: profile=%s environment=%s integration_type=%s acting_account=%s\n",
+		value(p.Scope.Profile), value(p.Scope.Environment), value(p.Scope.IntegrationType), value(p.Scope.ActingAccount))
+	for _, rows := range [][]analyticsResourceSync{p.Resources, p.DependentErrors} {
+		for _, r := range rows {
+			fmt.Fprintf(w, "  %s status=%s last_synced_at=%s\n", r.Resource, r.Status, value(r.LastSyncedAt))
+		}
+	}
+	if !p.Complete {
+		fmt.Fprintf(w, "WARNING: Incomplete sync. These are partial totals. To refresh all pages, run: %s\n", p.refreshCommand(dbPath))
+	}
+	for _, warning := range p.Warnings {
+		fmt.Fprintln(w, "Warning:", warning)
+	}
+	fmt.Fprintln(w)
+}
+
+// refreshCommand is the sync invocation that refills the scope this report
+// read. A bare `straddle sync` resolves the default profile, the sticky
+// account and the default database, which can be a different scope.
+func (p analyticsProvenance) refreshCommand(dbPath string) string {
+	windows := runtime.GOOS == "windows"
+	command := "straddle sync --full --max-pages 0"
+	if p.Scope.Profile != nil {
+		command += " --profile " + shellWord(*p.Scope.Profile, windows)
+	}
+	if p.Scope.ActingAccount != nil {
+		command += " --account " + shellWord(*p.Scope.ActingAccount, windows)
+	}
+	if dbPath != "" {
+		command += " --db " + shellWord(dbPath, windows)
+	}
+	return command
+}
+
+// shellWord returns s as one pasteable command-line word, quoted only when it
+// holds anything beyond plain path characters. POSIX shells get single
+// quotes. Windows gets double quotes, which cmd.exe and PowerShell both
+// accept for the usual case of a path with spaces, and keeps backslashes
+// bare because they are path separators there.
+func shellWord(s string, windows bool) string {
+	plain := "@%+=:,./_-"
+	if windows {
+		plain = `@+=:,./_-\`
+	}
+	isPlain := func(r rune) bool {
+		return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(plain, r)
+	}
+	if s != "" && strings.IndexFunc(s, func(r rune) bool { return !isPlain(r) }) < 0 {
+		return s
+	}
+	if windows {
+		return `"` + s + `"`
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // straddleScanJSON streams the id and data of every row in a typed table
@@ -251,6 +433,41 @@ func daysUntil(ts string, now time.Time) (int, bool) {
 
 func straddleWantsJSON(cmd *cobra.Command, flags *rootFlags) bool {
 	return !wantsHumanTable(cmd.OutOrStdout(), flags)
+}
+
+// printAnalyticsJSON writes an analytics result as machine output. --select
+// projects the result but always keeps its top-level provenance, so selected
+// totals cannot shed their incomplete-sync flag. A selector that names
+// provenance fields (provenance.complete) keeps that narrower projection.
+func printAnalyticsJSON(cmd *cobra.Command, flags *rootFlags, result any) error {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	if flags.selectFields == "" {
+		return printOutputWithFlags(cmd.OutOrStdout(), raw, flags)
+	}
+	projected, err := filterFields(raw, flags.selectFields)
+	if err != nil {
+		return err
+	}
+	var kept map[string]json.RawMessage
+	if err := json.Unmarshal(projected, &kept); err != nil {
+		return err
+	}
+	if _, selected := kept["provenance"]; !selected {
+		var full struct {
+			Provenance json.RawMessage `json:"provenance"`
+		}
+		if err := json.Unmarshal(raw, &full); err != nil {
+			return err
+		}
+		kept["provenance"] = full.Provenance
+		if projected, err = json.Marshal(kept); err != nil {
+			return err
+		}
+	}
+	return renderOutputWithFlags(cmd.OutOrStdout(), projected, flags)
 }
 
 // dollars formats integer cents as a dollar string for human tables.
