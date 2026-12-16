@@ -136,10 +136,10 @@ func newCashflowCmd(flags *rootFlags) *cobra.Command {
 				Provenance: prov,
 			}
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
-			prov.print(w)
+			prov.print(w, dbPath)
 			fmt.Fprintf(w, "%-12s %8s %14s %8s %14s %14s\n", "DATE", "CHARGES", "IN", "PAYOUTS", "OUT", "NET")
 			for _, b := range buckets {
 				fmt.Fprintf(w, "%-12s %8d %14s %8d %14s %14s\n", b.Date, b.ChargeCount, dollars(b.ChargeIn), b.PayoutCount, dollars(b.PayoutOut), dollars(b.Net))

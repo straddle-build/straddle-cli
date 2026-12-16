@@ -109,10 +109,10 @@ func newExpiringCmd(flags *rootFlags) *cobra.Command {
 			}
 			result := expiringResult{WindowDays: days, Count: len(out), Paykeys: out, Provenance: prov}
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
-			prov.print(w)
+			prov.print(w, dbPath)
 			if len(out) == 0 {
 				fmt.Fprintln(w, "No expiring, expired, or recoverable-blocked paykeys.")
 				return nil

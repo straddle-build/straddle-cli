@@ -122,7 +122,7 @@ func newReconcileCmd(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			if !straddleWantsJSON(cmd, flags) {
-				prov.print(cmd.OutOrStdout())
+				prov.print(cmd.OutOrStdout(), dbPath)
 			}
 
 			// Single funding-event view.
@@ -136,7 +136,7 @@ func newReconcileCmd(flags *rootFlags) *cobra.Command {
 				}
 				if straddleWantsJSON(cmd, flags) {
 					g.Provenance = &prov
-					return flags.printJSON(cmd, g)
+					return printAnalyticsJSON(cmd, flags, g)
 				}
 				printReconcileGroup(cmd, *g)
 				return nil
@@ -149,7 +149,7 @@ func newReconcileCmd(flags *rootFlags) *cobra.Command {
 				}
 				if straddleWantsJSON(cmd, flags) {
 					bucket.Provenance = &prov
-					return flags.printJSON(cmd, bucket)
+					return printAnalyticsJSON(cmd, flags, bucket)
 				}
 				w := cmd.OutOrStdout()
 				fmt.Fprintf(w, "Outstanding (not yet settled): %d payments, %s\n\n", bucket.PaymentCount, dollars(bucket.PaymentTotal))
@@ -174,7 +174,7 @@ func newReconcileCmd(flags *rootFlags) *cobra.Command {
 				result.FundingEvents = []reconcileGroup{}
 			}
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
 			if len(result.FundingEvents) == 0 && result.Outstanding.PaymentCount == 0 {

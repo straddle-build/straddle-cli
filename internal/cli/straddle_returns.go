@@ -112,7 +112,7 @@ func newReturnsCmd(flags *rootFlags) *cobra.Command {
 				return err
 			}
 			if !straddleWantsJSON(cmd, flags) {
-				prov.print(cmd.OutOrStdout())
+				prov.print(cmd.OutOrStdout(), dbPath)
 			}
 			result := returnsResult{WindowDays: days, Count: len(entries), Total: total, Provenance: prov}
 
@@ -148,7 +148,7 @@ func newReturnsCmd(flags *rootFlags) *cobra.Command {
 				})
 				result.Offenders = offenders
 				if straddleWantsJSON(cmd, flags) {
-					return flags.printJSON(cmd, result)
+					return printAnalyticsJSON(cmd, flags, result)
 				}
 				w := cmd.OutOrStdout()
 				if len(offenders) == 0 {
@@ -182,7 +182,7 @@ func newReturnsCmd(flags *rootFlags) *cobra.Command {
 			})
 			result.Returns = entries
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
 			if len(entries) == 0 {

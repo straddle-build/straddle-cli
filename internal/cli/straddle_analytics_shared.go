@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -235,7 +237,9 @@ func (p *analyticsProvenance) resourceSync(state store.SyncState) analyticsResou
 	return r
 }
 
-func (p analyticsProvenance) print(w io.Writer) {
+// print writes the human provenance block. dbPath is the report's --db value
+// ("" for the default database); the refresh hint repeats it.
+func (p analyticsProvenance) print(w io.Writer, dbPath string) {
 	value := func(s *string) string {
 		if s == nil {
 			return "none"
@@ -250,12 +254,52 @@ func (p analyticsProvenance) print(w io.Writer) {
 		}
 	}
 	if !p.Complete {
-		fmt.Fprintln(w, "WARNING: Incomplete sync. These are partial totals. Run 'straddle sync --full --max-pages 0' to refresh all pages.")
+		fmt.Fprintf(w, "WARNING: Incomplete sync. These are partial totals. To refresh all pages, run: %s\n", p.refreshCommand(dbPath))
 	}
 	for _, warning := range p.Warnings {
 		fmt.Fprintln(w, "Warning:", warning)
 	}
 	fmt.Fprintln(w)
+}
+
+// refreshCommand is the sync invocation that refills the scope this report
+// read. A bare `straddle sync` resolves the default profile, the sticky
+// account and the default database, which can be a different scope.
+func (p analyticsProvenance) refreshCommand(dbPath string) string {
+	windows := runtime.GOOS == "windows"
+	command := "straddle sync --full --max-pages 0"
+	if p.Scope.Profile != nil {
+		command += " --profile " + shellWord(*p.Scope.Profile, windows)
+	}
+	if p.Scope.ActingAccount != nil {
+		command += " --account " + shellWord(*p.Scope.ActingAccount, windows)
+	}
+	if dbPath != "" {
+		command += " --db " + shellWord(dbPath, windows)
+	}
+	return command
+}
+
+// shellWord returns s as one pasteable command-line word, quoted only when it
+// holds anything beyond plain path characters. POSIX shells get single
+// quotes. Windows gets double quotes, which cmd.exe and PowerShell both
+// accept for the usual case of a path with spaces, and keeps backslashes
+// bare because they are path separators there.
+func shellWord(s string, windows bool) string {
+	plain := "@%+=:,./_-"
+	if windows {
+		plain = `@+=:,./_-\`
+	}
+	isPlain := func(r rune) bool {
+		return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(plain, r)
+	}
+	if s != "" && strings.IndexFunc(s, func(r rune) bool { return !isPlain(r) }) < 0 {
+		return s
+	}
+	if windows {
+		return `"` + s + `"`
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // straddleScanJSON streams the id and data of every row in a typed table
@@ -389,6 +433,41 @@ func daysUntil(ts string, now time.Time) (int, bool) {
 
 func straddleWantsJSON(cmd *cobra.Command, flags *rootFlags) bool {
 	return !wantsHumanTable(cmd.OutOrStdout(), flags)
+}
+
+// printAnalyticsJSON writes an analytics result as machine output. --select
+// projects the result but always keeps its top-level provenance, so selected
+// totals cannot shed their incomplete-sync flag. A selector that names
+// provenance fields (provenance.complete) keeps that narrower projection.
+func printAnalyticsJSON(cmd *cobra.Command, flags *rootFlags, result any) error {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	if flags.selectFields == "" {
+		return printOutputWithFlags(cmd.OutOrStdout(), raw, flags)
+	}
+	projected, err := filterFields(raw, flags.selectFields)
+	if err != nil {
+		return err
+	}
+	var kept map[string]json.RawMessage
+	if err := json.Unmarshal(projected, &kept); err != nil {
+		return err
+	}
+	if _, selected := kept["provenance"]; !selected {
+		var full struct {
+			Provenance json.RawMessage `json:"provenance"`
+		}
+		if err := json.Unmarshal(raw, &full); err != nil {
+			return err
+		}
+		kept["provenance"] = full.Provenance
+		if projected, err = json.Marshal(kept); err != nil {
+			return err
+		}
+	}
+	return renderOutputWithFlags(cmd.OutOrStdout(), projected, flags)
 }
 
 // dollars formats integer cents as a dollar string for human tables.

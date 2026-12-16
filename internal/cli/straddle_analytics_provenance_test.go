@@ -4,6 +4,7 @@ package cli
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -16,17 +17,121 @@ import (
 
 func analyticsOutput(t *testing.T, path string, args ...string) string {
 	t.Helper()
+	stdout, _ := analyticsStreams(t, append(args, "--db", path)...)
+	return stdout
+}
+
+func analyticsStreams(t *testing.T, args ...string) (stdout, stderr string) {
+	t.Helper()
 	terminal := true
 	oldTerminal, oldHuman, oldColor, oldResource := isTerminalOverride, humanFriendly, noColor, currentResource
 	defer func() {
 		isTerminalOverride, humanFriendly, noColor, currentResource = oldTerminal, oldHuman, oldColor, oldResource
 	}()
 	isTerminalOverride = &terminal
-	stdout, stderr, err := runRootForAPITest(t, append(args, "--db", path), "")
+	stdout, stderr, err := runRootForAPITest(t, args, "")
 	if err != nil {
 		t.Fatalf("%v: %v %s", args, err, stderr)
 	}
-	return stdout
+	return stdout, stderr
+}
+
+func TestAnalyticsProjectionKeepsRowsAndProvenance(t *testing.T) {
+	created := time.Now().UTC().Format(time.RFC3339)
+	server, _ := newListAPI(t, map[string]string{"/v1/payments": `{"data":[{"id":"one","payment_type":"charge","amount":43,"status":"scheduled","created_at":"` + created + `"}],"next_cursor":"2"}`})
+	isolateStoreScopeEnv(t, server.URL)
+	path := filepath.Join(t.TempDir(), "data.db")
+	analyticsOutput(t, path, "sync", "--resources", "payments", "--max-pages", "1")
+	encoded := func(v any) string {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	incomplete := func(result map[string]any) bool {
+		p, ok := result["provenance"].(map[string]any)
+		return ok && p["complete"] == false && p["source"] == "local"
+	}
+
+	rows := decodeAPIEnvelope(t, analyticsOutput(t, path, "pipeline", "--cancelable", "--json", "--select", "id,type,status,amount"))
+	if got := encoded(rows["payments"]); got != `[{"amount":43,"id":"one","status":"scheduled","type":"charge"}]` || !incomplete(rows) {
+		t.Errorf("selected cancelable rows: %v", rows)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--csv"}, "amount,cancelable,id,status,type\n43,true,one,scheduled,charge\n"},
+		{[]string{"--csv", "--select", "id,amount"}, "amount,id\n43,one\n"},
+	} {
+		stdout, stderr := analyticsStreams(t, append([]string{"pipeline", "--cancelable", "--db", path}, tc.args...)...)
+		if stdout != tc.want || !strings.Contains(stderr, "Incomplete sync") {
+			t.Errorf("%v: stdout %q, stderr %q", tc.args, stdout, stderr)
+		}
+	}
+
+	totals := decodeAPIEnvelope(t, analyticsOutput(t, path, "cashflow", "--json", "--select", "total_in,total_out"))
+	if len(totals) != 3 || totals["total_in"] != float64(43) || totals["total_out"] != float64(0) || !incomplete(totals) {
+		t.Errorf("selected totals: %v", totals)
+	}
+	narrowed := decodeAPIEnvelope(t, analyticsOutput(t, path, "cashflow", "--json", "--select", "total_in,provenance.complete"))
+	if got := encoded(narrowed); got != `{"provenance":{"complete":false},"total_in":43}` {
+		t.Errorf("explicit provenance selection: %s", got)
+	}
+	if _, _, err := runRootForAPITest(t, []string{"cashflow", "--json", "--select", "no_such_field", "--db", path}, ""); err == nil {
+		t.Fatal("unmatched --select succeeded")
+	}
+}
+
+func TestIncompleteSyncHintTargetsReportedScope(t *testing.T) {
+	const hint = "To refresh all pages, run: straddle sync --full --max-pages 0"
+	t.Run("default scope", func(t *testing.T) {
+		isolateStoreScopeEnv(t, "https://sandbox.example")
+		if out, _ := analyticsStreams(t, "returns"); !strings.Contains(out, hint+"\n") {
+			t.Fatalf("hint: %s", out)
+		}
+	})
+	t.Run("explicit scope", func(t *testing.T) {
+		isolateStoreScopeEnv(t, "https://sandbox.example")
+		useAccount(t, "saas", "sticky")
+		if err := saveProfileStore(&profileStore{Profiles: map[string]Profile{"report": {Name: "report", Values: map[string]string{"account": "acct_a"}}}}); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "data.db")
+		if out := analyticsOutput(t, path, "returns", "--profile", "report"); !strings.Contains(out, hint+" --profile report --account acct_a --db "+path+"\n") {
+			t.Fatalf("hint: %s", out)
+		}
+		spaced := filepath.Join(t.TempDir(), "month end", "data.db")
+		if err := os.MkdirAll(filepath.Dir(spaced), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out := analyticsOutput(t, spaced, "cashflow", "--account", "acct_b"); !strings.Contains(out, hint+" --account acct_b --db '"+spaced+"'\n") {
+			t.Fatalf("hint: %s", out)
+		}
+	})
+}
+
+func TestShellWordQuotesOnlyWhenNeeded(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		windows bool
+		want    string
+	}{
+		{"/tmp/reports/data.db", false, "/tmp/reports/data.db"},
+		{"/tmp/month end/data.db", false, "'/tmp/month end/data.db'"},
+		{"it's $HOME", false, `'it'\''s $HOME'`},
+		{"", false, "''"},
+		{`C:\Users\me\data.db`, false, `'C:\Users\me\data.db'`},
+		{`C:\Users\me\data.db`, true, `C:\Users\me\data.db`},
+		{`C:\Users\me\month end\data.db`, true, `"C:\Users\me\month end\data.db"`},
+	} {
+		if got := shellWord(tc.in, tc.windows); got != tc.want {
+			t.Errorf("shellWord(%q, windows=%t) = %s, want %s", tc.in, tc.windows, got, tc.want)
+		}
+	}
 }
 
 func TestAnalyticsViews(t *testing.T) {

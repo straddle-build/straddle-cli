@@ -119,10 +119,10 @@ func newReviewQueueCmd(flags *rootFlags) *cobra.Command {
 			}
 			result := reviewQueueResult{Count: len(items), Items: items, Provenance: prov}
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
-			prov.print(w)
+			prov.print(w, dbPath)
 			if len(items) == 0 {
 				fmt.Fprintln(w, "Review queue empty. (Run 'straddle sync' if you expected items.)")
 				return nil
