@@ -184,6 +184,7 @@ func (h *fakeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func isolateEventsTail(t *testing.T, server *httptest.Server) {
 	t.Helper()
 	isolateAPIConfig(t)
+	t.Setenv(webhookSecretEnv, webhookTestSecret)
 	t.Setenv("STRADDLE_API_KEY", "straddle-api-key-must-not-be-sent")
 	t.Setenv("STRADDLE_POLLING_URL", server.URL+"/api/v1/app/app_x/polling-endpoint/poll_x/consumer/{consumer_id}")
 	t.Setenv("STRADDLE_POLLING_TOKEN", tailTestToken)
@@ -564,6 +565,7 @@ func TestEventsTailPermanentFailures(t *testing.T) {
 		wantCommits  int
 	}{
 		{name: "rejected token", pollStatus: 401, pollBody: `{"detail":"bad token ` + tailTestToken + `"}`, wantExit: 4, wantErr: "poll: HTTP 401"},
+		{name: "echoed credentials", pollStatus: 401, pollBody: "whsec_abc+/== appsk_example.us", wantExit: 4, wantErr: "[REDACTED] [REDACTED]"},
 		{name: "unknown endpoint", pollStatus: 404, pollBody: `{"detail":"not found"}`, wantExit: 3, wantErr: "STRADDLE_POLLING_URL"},
 		{name: "invalid request", pollStatus: 400, pollBody: `{"detail":"consumer group name must only contain alphanumeric characters"}`, wantExit: 5, wantErr: "alphanumeric"},
 		{name: "a redirect is not followed", pollStatus: 307, pollBody: ``, wantExit: 5, wantErr: "HTTP 307"},
@@ -636,6 +638,12 @@ func TestEventsTailRejectsInvalidSettings(t *testing.T) {
 		{name: "consumer ID over 64 bytes", url: "server", token: tailTestToken, args: []string{"--consumer", strings.Repeat("x", 65)}, wantExit: 2, wantErr: "--consumer"},
 		{name: "account ID that is not a UUID", url: "server", token: tailTestToken, args: []string{"--account-id", "acct_123"}, wantExit: 2, wantErr: "--account-id"},
 		{name: "relative forward URL", url: "server", token: tailTestToken, args: []string{"--forward-to", "localhost:3000/hooks"}, wantExit: 2, wantErr: "--forward-to"},
+		{name: "remote HTTPS", url: "server", token: tailTestToken, args: []string{"--forward-to", "https://example.com/hooks"}, wantExit: 2, wantErr: "--forward-to"},
+		{name: "private network", url: "server", token: tailTestToken, args: []string{"--forward-to", "http://192.168.1.10/hooks"}, wantExit: 2, wantErr: "--forward-to"},
+		{name: "userinfo", url: "server", token: tailTestToken, args: []string{"--forward-to", "http://user:pass@localhost:3000/hooks"}, wantExit: 2, wantErr: "--forward-to"},
+		{name: "stdin without forwarding", url: "server", token: tailTestToken, args: []string{"--secret-stdin"}, wantExit: 2, wantErr: "--forward-to"},
+		{name: "file without forwarding", url: "server", token: tailTestToken, args: []string{"--write-env", ".env"}, wantExit: 2, wantErr: "--forward-to"},
+		{name: "force without file", url: "server", token: tailTestToken, args: []string{"--forward-to", "http://localhost", "--force"}, wantExit: 2, wantErr: "--write-env"},
 		{name: "zero interval", url: "server", token: tailTestToken, args: []string{"--interval", "0s"}, wantExit: 2, wantErr: "--interval"},
 		{name: "account header flag", url: "server", token: tailTestToken, args: []string{"--account", tailTestAccountA}, wantExit: 2, wantErr: "remove --account"},
 	}
@@ -761,6 +769,97 @@ func TestEventsTailHumanOutput(t *testing.T) {
 	for _, line := range []string{`Tailing events as consumer "human"`, `Stopped; consumer "human" resumes after the last event shown.`} {
 		if !strings.Contains(stderr, line) {
 			t.Errorf("stderr lacks %q:\n%s", line, stderr)
+		}
+	}
+}
+
+func TestEventsTailSignedMetadataOnly(t *testing.T) {
+	const payload = `{"account_id":"acct", "event_id":"evt", "data":{"id":"resource","status":"active","paykey":"a1b2c3d4.02.secretpaykeyvalue"}}`
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	poller := newFakePoller([]string{payload})
+	poller.stop = cancel
+	server := httptest.NewServer(poller)
+	defer server.Close()
+	isolateEventsTail(t, server)
+	t.Setenv(webhookSecretEnv, "")
+	path := filepath.Join(t.TempDir(), ".env")
+	var attempts int
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		poller.mu.Lock()
+		defer poller.mu.Unlock()
+		attempts++
+		if len(poller.commits) != 0 || r.URL.Path != "/hook" || r.Method != "POST" {
+			t.Error("committed early or followed redirect")
+		}
+		file, err := os.ReadFile(path)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		secret := strings.TrimPrefix(strings.TrimSpace(string(file)), webhookSecretEnv+"=")
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != payload || r.Header.Get("webhook-id") != "msg_0" || verifyStandardWebhook(secret, "webhook", r.Header, body) != nil {
+			t.Error("wrong payload, id or signature")
+		}
+		if attempts == 1 {
+			http.Redirect(w, r, "/elsewhere", http.StatusFound)
+		}
+	}))
+	defer receiver.Close()
+	args := []string{"--json", "--metadata-only", "--forward-to", receiver.URL + "/hook?key=appsk_example.us", "--write-env", path}
+	if _, warn, err := runEventsTail(t, ctx, append(args, "--dry-run")...); err != nil || strings.Contains(warn, "appsk_") {
+		t.Fatalf("dry run: %v %s", err, warn)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("dry run created secret")
+	}
+	out, warn, err := runEventsTail(t, ctx, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"offset":0,"id":"msg_0","event_id":"evt","timestamp":"2026-09-30T15:10:00.760923964Z","event_type":"charge.event.v1","account_id":"acct","resource_id":"resource","status":"active","forward_status":200}`
+	if out != want+"\n" || !strings.Contains(warn, "HTTP 302") || strings.Contains(warn, "appsk_") || strings.Contains(warn, "whsec_") || strings.Contains(warn, "v1,") {
+		t.Fatalf("unexpected output: %q %q", out, warn)
+	}
+	poller.mu.Lock()
+	defer poller.mu.Unlock()
+	if attempts != 2 || fmt.Sprint(poller.commits) != "[0]" {
+		t.Fatalf("attempts %d commits %v", attempts, poller.commits)
+	}
+}
+
+func TestEventsTailMissingMessageID(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			cancel()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[{"offset":7,"payload":{"data":{}}}],"done":true}`)
+	}))
+	defer server.Close()
+	isolateEventsTail(t, server)
+	rv, local := newWebhookTestReceiver(t)
+	rv.respond = func(_ receivedWebhook, earlier []receivedWebhook) int {
+		if len(earlier) == 0 {
+			return 503
+		}
+		return 204
+	}
+	out, _, err := runEventsTail(t, ctx, "--forward-to", local.URL, "--json")
+	if err != nil || out != `{"offset":7,"timestamp":"","event_type":"","payload":{"data":{}},"forward_status":204}`+"\n" {
+		t.Fatalf("output %q, error %v", out, err)
+	}
+	got := rv.deliveries()
+	if len(got) != 2 {
+		t.Fatalf("got %d attempts", len(got))
+	}
+	for _, d := range got {
+		if d.verified != nil || d.header.Get("webhook-id") != "msg_offset_7" {
+			t.Fatal("bad fallback ID or signature")
 		}
 	}
 }

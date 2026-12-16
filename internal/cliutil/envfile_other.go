@@ -7,5 +7,5 @@ package cliutil
 import "os"
 
 func openEnvFile(path string) (*os.File, error) {
-	return os.Open(path)
+	return os.Open(path) // #nosec G304 -- explicit --write-env path, checked against Lstat before reading.
 }
