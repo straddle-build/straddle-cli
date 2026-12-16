@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,6 +84,51 @@ func TestAnalyticsProjectionKeepsRowsAndProvenance(t *testing.T) {
 	}
 	if _, _, err := runRootForAPITest(t, []string{"cashflow", "--json", "--select", "no_such_field", "--db", path}, ""); err == nil {
 		t.Fatal("unmatched --select succeeded")
+	}
+}
+
+func TestReturnsRepeatOffendersStableOrder(t *testing.T) {
+	server, _ := newListAPI(t, map[string]string{"/v1/payments": `[
+		{"id":"1","status":"failed","amount":10,"paykey":"pk_b"},
+		{"id":"2","status":"failed","amount":10,"paykey":"pk_b"},
+		{"id":"3","status":"failed","amount":10,"customer_details":{"id":"cus_b"}},
+		{"id":"4","status":"failed","amount":10,"customer_details":{"id":"cus_b"}},
+		{"id":"5","status":"failed","amount":10,"paykey":"pk_a"},
+		{"id":"6","status":"failed","amount":10,"paykey":"pk_a"},
+		{"id":"7","status":"failed","amount":10,"customer_details":{"id":"cus_a"}},
+		{"id":"8","status":"failed","amount":10,"customer_details":{"id":"cus_a"}},
+		{"id":"9","status":"failed","amount":20,"paykey":"pk_c"},
+		{"id":"10","status":"failed","amount":20,"paykey":"pk_c"},
+		{"id":"11","status":"failed","amount":5,"paykey":"pk_top"},
+		{"id":"12","status":"failed","amount":5,"paykey":"pk_top"},
+		{"id":"13","status":"failed","amount":5,"paykey":"pk_top"}
+	]`})
+	isolateStoreScopeEnv(t, server.URL)
+	path := filepath.Join(t.TempDir(), "data.db")
+	analyticsOutput(t, path, "sync", "--resources", "payments")
+	want := []returnOffender{
+		{Paykey: "pk_top", Returns: 3, Total: 15},
+		{Paykey: "pk_c", Returns: 2, Total: 40},
+		{CustomerID: "cus_a", Returns: 2, Total: 20},
+		{CustomerID: "cus_b", Returns: 2, Total: 20},
+		{Paykey: "pk_a", Returns: 2, Total: 20},
+		{Paykey: "pk_b", Returns: 2, Total: 20},
+	}
+	var first string
+	for i := range 20 {
+		raw := analyticsOutput(t, path, "returns", "--repeat-offenders", "--days", "0", "--json")
+		if i == 0 {
+			var result returnsResult
+			if err := json.Unmarshal([]byte(raw), &result); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(result.Offenders, want) {
+				t.Fatalf("offenders = %+v, want %+v", result.Offenders, want)
+			}
+			first = raw
+		} else if raw != first {
+			t.Fatalf("returns JSON changed on run %d:\n%s\nfirst run:\n%s", i+1, raw, first)
+		}
 	}
 }
 
