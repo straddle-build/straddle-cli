@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  # Keep untrusted code from public forks on GitHub-hosted runners.
+  # Fork PRs default to GitHub-hosted runners to avoid Blacksmith charges, but can change this workflow.
   validate:
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: 30
