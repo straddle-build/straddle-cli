@@ -179,6 +179,12 @@ Reconciliation matches payments to funding events. Pipeline groups payment statu
 
 Returns groups failed and reversed payments with their recorded reason codes. Cashflow groups charge and payout volume by each payment's creation date, including days with no activity. Review queue sorts customers and paykeys awaiting review by age. Expiring identifies paykeys near expiry and blocked paykeys eligible for unblocking.
 
+Each JSON report includes a `provenance` object. It names the profile, environment, and acting account the report read, gives the sync status of each resource behind the report, and sets `complete`. When `complete` is `false`, the totals cover only part of the synced history. `--select` keeps `provenance` beside the fields you choose. In a terminal, the report prints the same scope, and an incomplete report prints the `straddle sync` command that refreshes that scope.
+
+A resource is complete only after a sync reads every page of its unfiltered list. A sync that stops at `--max-pages` or `--latest-only` before the last page, or that sends a query filter such as `--resource-param payments:payment_type=charge`, leaves the resource incomplete until a full sync finishes.
+
+`pipeline --cancelable --json` returns the payment rows under `payments`, with `cancelable_count`, `cancelable_total`, and `provenance`. `--select id,status,amount` projects each row. `--csv` prints the rows alone and reports an incomplete sync on stderr.
+
 ## Choose output and handle errors
 
 Use `--json` for structured output, `--compact` for fewer fields, or `--select id,status` to choose fields on each returned resource. A selector that matches nothing reports the mismatch. Envelope paths such as `results.id` are not resource selectors.

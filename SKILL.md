@@ -237,7 +237,7 @@ List the synced charges and payouts that rolled into one funding event so you ca
 straddle pipeline --cancelable --json --select id,type,status,amount
 ```
 
-Narrow the pipeline to only payments still in a modifiable state and project just the fields you need.
+Narrow the pipeline to only payments still in a modifiable state and project just the fields you need. The result is an object: `payments` holds the selected fields of each payment, beside `cancelable_count`, `cancelable_total`, and `provenance`. When `provenance.complete` is `false`, the local sync is partial and the list can miss payments. Use `--csv` in place of `--json` to print the payment rows alone.
 
 ### Rank repeat ACH returners
 

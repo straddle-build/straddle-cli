@@ -24,8 +24,9 @@ type reviewItem struct {
 }
 
 type reviewQueueResult struct {
-	Count int          `json:"count"`
-	Items []reviewItem `json:"items"`
+	Count      int                 `json:"count"`
+	Items      []reviewItem        `json:"items"`
+	Provenance analyticsProvenance `json:"provenance"`
 }
 
 func ageInDays(createdAt string, now time.Time) int {
@@ -70,8 +71,10 @@ func newReviewQueueCmd(flags *rootFlags) *cobra.Command {
 
 			now := time.Now()
 			items := make([]reviewItem, 0)
+			var resources []string
 
 			if kind == "" || kind == "all" || kind == "customers" {
+				resources = append(resources, "customers")
 				customers, err := loadStraddleCustomers(cmd.Context(), db)
 				if err != nil {
 					return fmt.Errorf("loading customers: %w", err)
@@ -84,6 +87,7 @@ func newReviewQueueCmd(flags *rootFlags) *cobra.Command {
 				}
 			}
 			if kind == "" || kind == "all" || kind == "paykeys" {
+				resources = append(resources, "paykeys")
 				paykeys, err := loadStraddlePaykeys(cmd.Context(), db)
 				if err != nil {
 					return fmt.Errorf("loading paykeys: %w", err)
@@ -109,11 +113,16 @@ func newReviewQueueCmd(flags *rootFlags) *cobra.Command {
 				return ai > aj
 			})
 
-			result := reviewQueueResult{Count: len(items), Items: items}
+			prov, err := loadAnalyticsProvenance(cmd, flags, db, resources...)
+			if err != nil {
+				return err
+			}
+			result := reviewQueueResult{Count: len(items), Items: items, Provenance: prov}
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
+			prov.print(w, dbPath)
 			if len(items) == 0 {
 				fmt.Fprintln(w, "Review queue empty. (Run 'straddle sync' if you expected items.)")
 				return nil

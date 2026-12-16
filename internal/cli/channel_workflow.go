@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/straddle-build/straddle-cli/internal/store"
 )
 
 func newWorkflowCmd(flags *rootFlags) *cobra.Command {
@@ -60,23 +61,25 @@ stored before a resource failed.`,
 			if err != nil {
 				return err
 			}
-			s, err := openScopedStore(ctx, dbPath)
-			if err != nil {
-				return fmt.Errorf("opening store: %w", err)
+			var s *store.Store
+			if !c.DryRun {
+				s, err = openScopedStore(ctx, dbPath)
+				if err != nil {
+					return fmt.Errorf("opening store: %w", err)
+				}
+				defer s.Close()
 			}
-			defer s.Close()
 
 			resources := []string{"accounts", "customers", "funding-events", "linked-bank-accounts", "organizations", "paykeys", "payments", "representatives"}
 			totalSynced := 0
 			resourcesSynced := 0
 			var resourceErrors []error
 
-			// --full clears the cursor here because syncResource reads
-			// existingCursor unconditionally; its full param only gates the
-			// since filter, not cursor reset. Mirrors newSyncCmd's pattern.
-			if full {
+			if full && !c.DryRun {
 				for _, resource := range resources {
-					_ = s.SaveSyncState(resource, "", 0)
+					if err := s.ClearSyncCursor(resource); err != nil {
+						return fmt.Errorf("resetting %s cursor: %w", resource, err)
+					}
 				}
 			}
 

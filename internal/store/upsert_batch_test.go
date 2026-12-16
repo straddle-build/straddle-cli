@@ -363,15 +363,18 @@ func TestUpsertBatch_TypedFailureDoesNotStrandCapabilityRequestsGeneric(t *testi
 		json.RawMessage(`{"id": "orphan-002"}`),
 		json.RawMessage(`{"id": "orphan-003"}`),
 	}
-	stored, extractFailures, err := s.UpsertBatch("capability_requests", items)
+	result, err := s.UpsertBatchWithStats("capability_requests", items)
 	if err != nil {
-		t.Fatalf("UpsertBatch: %v (typed-table failure must not propagate)", err)
+		t.Fatalf("UpsertBatchWithStats: %v (typed-table failure must not propagate)", err)
 	}
-	if stored != len(items) {
-		t.Fatalf("stored = %d, want %d (generic resources rows must land even when typed table fails)", stored, len(items))
+	if result.Stored != len(items) {
+		t.Fatalf("stored = %d, want %d (generic resources rows must land even when typed table fails)", result.Stored, len(items))
 	}
-	if extractFailures != 0 {
-		t.Fatalf("extractFailures = %d, want 0", extractFailures)
+	if result.ExtractFailures != 0 {
+		t.Fatalf("extractFailures = %d, want 0", result.ExtractFailures)
+	}
+	if result.TypedFailures != len(items) {
+		t.Fatalf("typedFailures = %d, want %d (callers must learn the typed table is missing rows)", result.TypedFailures, len(items))
 	}
 
 	db := s.db
