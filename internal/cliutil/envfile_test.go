@@ -95,3 +95,39 @@ func TestGenerateWebhookSecret(t *testing.T) {
 		t.Fatal("expected fresh 256-bit Standard Webhooks secrets")
 	}
 }
+
+func TestWriteEnvSecretConcurrentWriters(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix file locking")
+	}
+	path := filepath.Join(t.TempDir(), ".env")
+	if err := os.WriteFile(path, []byte("OTHER=x\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan string)
+	const writers = 12
+	for range writers {
+		go func() {
+			value := GenerateWebhookSecret()
+			<-start
+			if err := WriteEnvSecret(path, "KEY", value, false); err != nil {
+				value = ""
+			}
+			results <- value
+		}()
+	}
+	close(start)
+	var winner string
+	for range writers {
+		if value := <-results; value != "" {
+			if winner != "" {
+				t.Error("multiple writers succeeded")
+			}
+			winner = value
+		}
+	}
+	if data, err := os.ReadFile(path); err != nil || winner == "" || string(data) != "OTHER=x\nKEY="+winner+"\n" {
+		t.Fatal("winning secret was not preserved")
+	}
+}

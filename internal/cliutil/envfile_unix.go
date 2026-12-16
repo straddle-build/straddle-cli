@@ -4,6 +4,21 @@
 
 package cliutil
 
-import "syscall"
+import (
+	"os"
+	"syscall"
+)
 
-const envOpenFlags = syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+func openEnvFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	// Hold the inode lock through rename. A waiting writer will see a
+	// different inode at path before it can publish its replacement.
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}

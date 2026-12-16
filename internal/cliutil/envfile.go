@@ -22,7 +22,7 @@ var (
 // GenerateWebhookSecret returns a fresh Standard Webhooks signing secret.
 func GenerateWebhookSecret() string {
 	var key [32]byte
-	rand.Read(key[:])
+	_, _ = rand.Read(key[:])
 	return "whsec_" + base64.StdEncoding.EncodeToString(key[:])
 }
 
@@ -34,7 +34,15 @@ func WriteEnvSecret(path, key, value string, force bool) error {
 	original, err := os.Lstat(path)
 	var contents string
 	if err == nil {
-		contents, err = readEnvFile(path, original)
+		if !original.Mode().IsRegular() {
+			return errors.New("env file must be a regular file, not a symlink or device")
+		}
+		f, err := openEnvFile(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		contents, err = readEnvFile(f, original)
 		if err != nil {
 			return err
 		}
@@ -95,15 +103,7 @@ func WriteEnvSecret(path, key, value string, force bool) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-func readEnvFile(path string, original os.FileInfo) (string, error) {
-	if !original.Mode().IsRegular() {
-		return "", errors.New("env file must be a regular file, not a symlink or device")
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|envOpenFlags, 0)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
+func readEnvFile(f *os.File, original os.FileInfo) (string, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return "", err
