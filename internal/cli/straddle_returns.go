@@ -144,7 +144,13 @@ func newReturnsCmd(flags *rootFlags) *cobra.Command {
 					if offenders[i].Returns != offenders[j].Returns {
 						return offenders[i].Returns > offenders[j].Returns
 					}
-					return offenders[i].Total > offenders[j].Total
+					if offenders[i].Total != offenders[j].Total {
+						return offenders[i].Total > offenders[j].Total
+					}
+					if offenders[i].Paykey != offenders[j].Paykey {
+						return offenders[i].Paykey < offenders[j].Paykey
+					}
+					return offenders[i].CustomerID < offenders[j].CustomerID
 				})
 				result.Offenders = offenders
 				if straddleWantsJSON(cmd, flags) {
