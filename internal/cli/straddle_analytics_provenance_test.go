@@ -98,12 +98,16 @@ func TestReturnsRepeatOffendersStableOrder(t *testing.T) {
 		{"id":"7","status":"failed","amount":10,"customer_details":{"id":"cus_a"}},
 		{"id":"8","status":"failed","amount":10,"customer_details":{"id":"cus_a"}},
 		{"id":"9","status":"failed","amount":20,"paykey":"pk_c"},
-		{"id":"10","status":"failed","amount":20,"paykey":"pk_c"}
+		{"id":"10","status":"failed","amount":20,"paykey":"pk_c"},
+		{"id":"11","status":"failed","amount":5,"paykey":"pk_top"},
+		{"id":"12","status":"failed","amount":5,"paykey":"pk_top"},
+		{"id":"13","status":"failed","amount":5,"paykey":"pk_top"}
 	]`})
 	isolateStoreScopeEnv(t, server.URL)
 	path := filepath.Join(t.TempDir(), "data.db")
 	analyticsOutput(t, path, "sync", "--resources", "payments")
 	want := []returnOffender{
+		{Paykey: "pk_top", Returns: 3, Total: 15},
 		{Paykey: "pk_c", Returns: 2, Total: 40},
 		{CustomerID: "cus_a", Returns: 2, Total: 20},
 		{CustomerID: "cus_b", Returns: 2, Total: 20},

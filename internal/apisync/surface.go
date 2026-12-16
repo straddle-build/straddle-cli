@@ -30,9 +30,21 @@ type schemaNode struct {
 	Enum                 []json.RawMessage          `json:"enum"`
 	Default              json.RawMessage            `json:"default"`
 
-	// Each child inherits only the refs that contributed its schema, not allOf siblings.
-	propertyRefs map[string][]string
-	itemRefs     []string
+	// resolveSchema moves Properties into scopedProperties. A property that
+	// several allOf members declare keeps one declaration per member, because
+	// each member nests it in different component schemas.
+	scopedProperties map[string][]scopedSchema
+	itemRefs         []string
+	// The component schemas this node is nested in, across its declarations.
+	ancestorRefs []string
+}
+
+// scopedSchema is a child schema and the component schemas it is nested in.
+// A $ref back to one of those is recursive. A $ref to a schema that only an
+// allOf sibling came from is not.
+type scopedSchema struct {
+	raw  json.RawMessage
+	refs []string
 }
 
 type surfaceDeriver struct {
@@ -100,11 +112,10 @@ func SurfaceFromOperation(op Operation, doc *parsedDocument) (surface.Surface, [
 		derived.HasBody = true
 		derived.BodyRequired = parsed.operation.RequestBody.Required
 		if schema, ok := requestBodySchema(parsed.operation.RequestBody); ok {
-			stack := map[string]bool{}
-			root, rootReasons := deriver.resolveSchema(schema, "/", stack)
+			root, rootReasons := deriver.resolveSchema(schema, "/", map[string]bool{})
 			reasons = append(reasons, rootReasons...)
 			if len(rootReasons) == 0 {
-				bodyFlags, bodyReasons := deriver.flattenNode(root, nil, nil, derived.BodyRequired, stack)
+				bodyFlags, bodyReasons := deriver.flattenNode(root, nil, nil, derived.BodyRequired)
 				derived.Flags = append(derived.Flags, bodyFlags...)
 				reasons = append(reasons, bodyReasons...)
 			}
@@ -251,18 +262,18 @@ func (d surfaceDeriver) formFlags(media rawMediaType, bodyRequired bool) ([]surf
 	if len(reasons) > 0 {
 		return nil, reasons
 	}
-	if len(root.Properties) == 0 {
+	if len(root.scopedProperties) == 0 {
 		return nil, noFiles
 	}
-	names := make([]string, 0, len(root.Properties))
-	for name := range root.Properties {
+	names := make([]string, 0, len(root.scopedProperties))
+	for name := range root.scopedProperties {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	required := stringSet(root.Required)
 	var flags []surface.Flag
 	for _, name := range names {
-		node, nodeReasons := d.resolveSchema(root.Properties[name], "/"+name, map[string]bool{})
+		node, nodeReasons := d.resolveScopedSchemas(root.scopedProperties[name], "/"+name)
 		if len(nodeReasons) > 0 {
 			reasons = append(reasons, nodeReasons...)
 			continue
@@ -313,20 +324,19 @@ func (d surfaceDeriver) resolveSchema(raw json.RawMessage, pointer string, stack
 		stack[node.Ref] = true
 		resolved, reasons = d.resolveSchema(component, pointer, stack)
 		delete(stack, node.Ref)
-		if len(resolved.Properties) > 0 && resolved.propertyRefs == nil {
-			resolved.propertyRefs = make(map[string][]string, len(resolved.Properties))
-		}
-		for name := range resolved.Properties {
-			resolved.propertyRefs[name] = append(resolved.propertyRefs[name], node.Ref)
-		}
-		if len(resolved.Items) > 0 {
-			resolved.itemRefs = append(resolved.itemRefs, node.Ref)
-		}
+		tagSchemaNodeRefs(&resolved, node.Ref)
 	}
 
 	allOf := node.AllOf
 	node.Ref = ""
 	node.AllOf = nil
+	if len(node.Properties) > 0 {
+		node.scopedProperties = make(map[string][]scopedSchema, len(node.Properties))
+		for name, property := range node.Properties {
+			node.scopedProperties[name] = []scopedSchema{{raw: property}}
+		}
+		node.Properties = nil
+	}
 	resolved, mergeReasons := mergeSchemaNodes(resolved, node, pointer)
 	reasons = append(reasons, mergeReasons...)
 	for _, member := range allOf {
@@ -357,21 +367,11 @@ func mergeSchemaNodes(base, overlay schemaNode, pointer string) (schemaNode, []s
 	if overlay.ContentMediaType != "" {
 		base.ContentMediaType = overlay.ContentMediaType
 	}
-	if base.Properties == nil && len(overlay.Properties) > 0 {
-		base.Properties = make(map[string]json.RawMessage, len(overlay.Properties))
-	}
-	for name, property := range overlay.Properties {
-		if existing, ok := base.Properties[name]; ok {
-			base.Properties[name] = combineAllOfSchemas(existing, property)
-			continue
-		}
-		base.Properties[name] = append(json.RawMessage(nil), property...)
-	}
-	if base.propertyRefs == nil {
-		base.propertyRefs = overlay.propertyRefs
+	if base.scopedProperties == nil {
+		base.scopedProperties = overlay.scopedProperties
 	} else {
-		for name, refs := range overlay.propertyRefs {
-			base.propertyRefs[name] = appendUnique(base.propertyRefs[name], refs...)
+		for name, declarations := range overlay.scopedProperties {
+			base.scopedProperties[name] = append(base.scopedProperties[name], declarations...)
 		}
 	}
 	base.Required = appendUnique(base.Required, overlay.Required...)
@@ -421,46 +421,52 @@ func intersectEnums(base, overlay []json.RawMessage) []json.RawMessage {
 	return shared
 }
 
-func combineAllOfSchemas(base, overlay json.RawMessage) json.RawMessage {
-	combined := make(json.RawMessage, 0, len(base)+len(overlay)+14)
-	combined = append(combined, `{"allOf":[`...)
-	combined = append(combined, base...)
-	combined = append(combined, ',')
-	combined = append(combined, overlay...)
-	return append(combined, ']', '}')
-}
-
-func pushSchemaRefs(stack map[string]bool, refs []string) func() {
-	added := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		if !stack[ref] {
-			stack[ref] = true
-			added = append(added, ref)
+// tagSchemaNodeRefs nests every child schema of node in refs.
+func tagSchemaNodeRefs(node *schemaNode, refs ...string) {
+	for _, declarations := range node.scopedProperties {
+		for i := range declarations {
+			declarations[i].refs = append(declarations[i].refs, refs...)
 		}
 	}
-	return func() {
-		for _, ref := range added {
-			delete(stack, ref)
-		}
+	if len(node.Items) > 0 {
+		node.itemRefs = append(node.itemRefs, refs...)
 	}
 }
 
-func (d surfaceDeriver) flattenNode(node schemaNode, nameParts, pointerParts []string, required bool, stack map[string]bool) ([]surface.Flag, []string) {
+// resolveScopedSchemas merges the declarations of one property. Each resolves
+// against only its own ancestors and passes them on to its children.
+func (d surfaceDeriver) resolveScopedSchemas(declarations []scopedSchema, pointer string) (schemaNode, []string) {
+	var merged schemaNode
+	var ancestorRefs, reasons []string
+	for _, declaration := range declarations {
+		part, partReasons := d.resolveSchema(declaration.raw, pointer, stringSet(declaration.refs))
+		reasons = append(reasons, partReasons...)
+		tagSchemaNodeRefs(&part, declaration.refs...)
+		ancestorRefs = append(ancestorRefs, declaration.refs...)
+		var mergeReasons []string
+		merged, mergeReasons = mergeSchemaNodes(merged, part, pointer)
+		reasons = append(reasons, mergeReasons...)
+	}
+	merged.ancestorRefs = ancestorRefs
+	return merged, reasons
+}
+
+func (d surfaceDeriver) flattenNode(node schemaNode, nameParts, pointerParts []string, required bool) ([]surface.Flag, []string) {
 	pointer := jsonPointer(pointerParts)
 	if (len(nameParts) > 0 && strings.EqualFold(nameParts[len(nameParts)-1], "metadata")) ||
 		len(node.OneOf) > 0 || len(node.AnyOf) > 0 || allowsAdditionalProperties(node.AdditionalProperties) {
 		flag := bodyFlag(node, nameParts, pointer, required, surface.KindJSON, false)
-		flag.Object = d.objectSchema(node, pointer, stack)
+		flag.Object = d.objectSchema(node, pointer, stringSet(node.ancestorRefs))
 		return []surface.Flag{flag}, nil
 	}
 
 	schemaType, hasType := nodeType(node)
-	if schemaType == "object" || (!hasType && len(node.Properties) > 0) {
-		if len(node.Properties) == 0 {
+	if schemaType == "object" || (!hasType && len(node.scopedProperties) > 0) {
+		if len(node.scopedProperties) == 0 {
 			return nil, []string{"schema node at " + pointer + " has no representable kind"}
 		}
-		propertyNames := make([]string, 0, len(node.Properties))
-		for name := range node.Properties {
+		propertyNames := make([]string, 0, len(node.scopedProperties))
+		for name := range node.scopedProperties {
 			propertyNames = append(propertyNames, name)
 		}
 		sort.Strings(propertyNames)
@@ -470,15 +476,14 @@ func (d surfaceDeriver) flattenNode(node schemaNode, nameParts, pointerParts []s
 		for _, name := range propertyNames {
 			propertyPointer := appendPath(pointerParts, name)
 			propertyName := appendPath(nameParts, name)
-			pop := pushSchemaRefs(stack, node.propertyRefs[name])
-			propertyNode, propertyReasons := d.resolveSchema(node.Properties[name], jsonPointer(propertyPointer), stack)
+			propertyNode, propertyReasons := d.resolveScopedSchemas(node.scopedProperties[name], jsonPointer(propertyPointer))
 			reasons = append(reasons, propertyReasons...)
-			if len(propertyReasons) == 0 {
-				propertyFlags, nestedReasons := d.flattenNode(propertyNode, propertyName, propertyPointer, required && requiredProperties[name], stack)
-				flags = append(flags, propertyFlags...)
-				reasons = append(reasons, nestedReasons...)
+			if len(propertyReasons) > 0 {
+				continue
 			}
-			pop()
+			propertyFlags, nestedReasons := d.flattenNode(propertyNode, propertyName, propertyPointer, required && requiredProperties[name])
+			flags = append(flags, propertyFlags...)
+			reasons = append(reasons, nestedReasons...)
 		}
 		return flags, reasons
 	}
@@ -486,9 +491,7 @@ func (d surfaceDeriver) flattenNode(node schemaNode, nameParts, pointerParts []s
 		if len(bytes.TrimSpace(node.Items)) == 0 {
 			return []surface.Flag{bodyFlag(node, nameParts, pointer, required, surface.KindJSON, false)}, nil
 		}
-		pop := pushSchemaRefs(stack, node.itemRefs)
-		items, reasons := d.resolveSchema(node.Items, pointer, stack)
-		pop()
+		items, reasons := d.resolveSchema(node.Items, pointer, stringSet(node.itemRefs))
 		itemType, ok := nodeType(items)
 		kind, repeatable := repeatableKind(itemType)
 		if len(reasons) == 0 && ok && repeatable {
@@ -530,9 +533,14 @@ func (d surfaceDeriver) objectSchema(node schemaNode, pointer string, stack map[
 			if schemaType, _ := nodeType(branch); schemaType == "null" {
 				continue
 			}
-			pop := pushSchemaRefs(stack, schemaReferences(raw))
+			references := schemaReferences(raw)
+			for _, reference := range references {
+				stack[reference] = true
+			}
 			branchObject := d.objectSchema(branch, pointer, stack)
-			pop()
+			for _, reference := range references {
+				delete(stack, reference)
+			}
 			if !branchObject {
 				return false
 			}

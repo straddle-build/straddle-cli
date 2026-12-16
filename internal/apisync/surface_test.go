@@ -666,6 +666,36 @@ components:
     Tree:
       type: array
       items: {$ref: "#/components/schemas/Tree"}
+    Root:
+      allOf: [{$ref: "#/components/schemas/SA"}, {$ref: "#/components/schemas/SB"}]
+    SA:
+      type: object
+      properties:
+        shared: {$ref: "#/components/schemas/SB"}
+    SB:
+      type: object
+      properties:
+        shared: {type: object, properties: {id: {type: string}}}
+    SN:
+      type: object
+      properties:
+        shared: {type: object, properties: {next: {$ref: "#/components/schemas/SB"}}}
+    MA:
+      type: object
+      properties:
+        shared: {$ref: "#/components/schemas/MB"}
+    MB:
+      type: object
+      properties:
+        shared: {$ref: "#/components/schemas/MA"}
+    Outer:
+      type: object
+      properties:
+        wrapper: {type: object, properties: {next: {$ref: "#/components/schemas/Outer"}}}
+    Union:
+      type: object
+      properties:
+        child: {oneOf: [{$ref: "#/components/schemas/Union"}, {type: "null"}]}
 paths:
   /v1/widgets:
     post:
@@ -675,12 +705,20 @@ paths:
         content:
           application/json:
             schema: `
-	const siblings = `{allOf: [{$ref: "#/components/schemas/Base"}, {$ref: "#/components/schemas/Audit"}]}`
+	const (
+		siblings = `{allOf: [{$ref: "#/components/schemas/Base"}, {$ref: "#/components/schemas/Audit"}]}`
+		shared   = `{allOf: [{$ref: "#/components/schemas/SA"}, {$ref: "#/components/schemas/SB"}]}`
+	)
 	for _, tc := range []struct {
-		name, schema, prefix string
+		name, schema string
+		flags        []string
 	}{
-		{"root siblings", siblings, ""},
-		{"nested siblings", `{type: object, properties: {meta: ` + siblings + `}}`, "meta"},
+		{"root siblings", siblings, []string{"actor", "audit-actor"}},
+		{"nested siblings", `{type: object, properties: {meta: ` + siblings + `}}`, []string{"meta-actor", "meta-audit-actor"}},
+		{"shared property", shared, []string{"shared-id", "shared-shared-id"}},
+		{"referenced shared property", `{$ref: "#/components/schemas/Root"}`, []string{"shared-id", "shared-shared-id"}},
+		{"nested shared property", `{type: object, properties: {meta: ` + shared + `}}`, []string{"meta-shared-id", "meta-shared-shared-id"}},
+		{"shared property with nested sibling ref", `{allOf: [{$ref: "#/components/schemas/SN"}, {$ref: "#/components/schemas/SB"}]}`, []string{"shared-id", "shared-next-shared-id"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			surfaces, unsupported, err := DeriveSurfaces(writeSurfaceSpec(t, spec+tc.schema))
@@ -688,21 +726,33 @@ paths:
 				t.Fatal(err)
 			}
 			got := requireSingleSupportedSurface(t, surfaces, unsupported)
-			for _, field := range []string{"actor", "audit-actor"} {
-				name := field
-				if tc.prefix != "" {
-					name = tc.prefix + "-" + field
-				}
+			if len(got.Flags) != len(tc.flags) {
+				t.Fatalf("Flags = %#v, want only %q", got.Flags, tc.flags)
+			}
+			for _, name := range tc.flags {
 				requireFlag(t, got, surface.Flag{Name: name, In: surface.InBody, Key: "/" + strings.ReplaceAll(name, "-", "/"), Kind: surface.KindString})
 			}
 		})
 	}
+	t.Run("recursive union", func(t *testing.T) {
+		surfaces, unsupported, err := DeriveSurfaces(writeSurfaceSpec(t, spec+`{$ref: "#/components/schemas/Union"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := requireSingleSupportedSurface(t, surfaces, unsupported)
+		requireFlag(t, got, surface.Flag{Name: "child", In: surface.InBody, Key: "/child", Kind: surface.KindJSON})
+		if flagByName(got.Flags, "child").Object {
+			t.Fatal("child.Object = true, want unknown shape for a union that refers to its ancestor")
+		}
+	})
 	for _, tc := range []struct {
 		name, schema, cycle string
 	}{
 		{"direct", `{$ref: "#/components/schemas/Node"}`, "Node at /child"},
 		{"wrapped", `{$ref: "#/components/schemas/Wrapped"}`, "Wrapped at /child"},
 		{"mutual", `{allOf: [{$ref: "#/components/schemas/A"}, {$ref: "#/components/schemas/B"}]}`, "A at /b/a"},
+		{"mutual through a shared property", `{allOf: [{$ref: "#/components/schemas/MA"}, {$ref: "#/components/schemas/MB"}]}`, "MA at /shared/shared"},
+		{"anonymous nested object", `{$ref: "#/components/schemas/Outer"}`, "Outer at /wrapper/next"},
 		{"array", `{$ref: "#/components/schemas/Tree"}`, "Tree at /"},
 		{"nested array", `{type: object, properties: {tree: {$ref: "#/components/schemas/Tree"}}}`, "Tree at /tree"},
 	} {
