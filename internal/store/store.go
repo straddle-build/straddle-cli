@@ -3948,13 +3948,29 @@ func HasExtractableID(resourceType string, item json.RawMessage) bool {
 	return extractBatchItemID(resourceType, obj) != ""
 }
 
-// UpsertBatch inserts or replaces multiple records in a single transaction
-// and returns (stored, extractFailures, err). stored counts rows landed in
-// the generic resources table; extractFailures counts items that survived
-// JSON unmarshal but had no extractable primary key (templated IDField AND
-// generic fallback both missed). callers (sync.go.tmpl) compare these
-// against len(items) to emit the per-item primary_key_unresolved warning
-// and the F4b stored_count_zero_after_extraction probe.
+// UpsertBatchResult counts what one UpsertBatchWithStats call did with its items.
+type UpsertBatchResult struct {
+	// Stored counts rows landed in the generic resources table.
+	Stored int
+	// ExtractFailures counts JSON objects with no extractable primary key.
+	ExtractFailures int
+	// TypedFailures counts stored rows whose typed-table insert failed, so
+	// readers of the typed table (analytics, dependent sync) cannot see them.
+	TypedFailures int
+}
+
+// UpsertBatch is UpsertBatchWithStats for callers that only need
+// (stored, extractFailures, err).
+func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, int, error) {
+	result, err := s.UpsertBatchWithStats(resourceType, items)
+	return result.Stored, result.ExtractFailures, err
+}
+
+// UpsertBatchWithStats inserts or replaces multiple records in a single
+// transaction. callers (sync.go.tmpl) compare the result against len(items)
+// to emit the per-item primary_key_unresolved warning and the F4b
+// stored_count_zero_after_extraction probe, and refuse to certify a sync as
+// complete when a typed-table insert failed.
 //
 // For resource types that have a domain-specific typed table, the per-item
 // generic insert is followed by a dispatch to the matching upsert<Pascal>Tx
@@ -3967,18 +3983,20 @@ func HasExtractableID(resourceType string, item json.RawMessage) bool {
 // didn't populate the parent path placeholder) rolls back only that typed
 // upsert. The generic resources row inserted just above it survives the
 // rollback, so successful API fetches never strand in memory because one
-// downstream typed table is misconfigured. Failures are surfaced via a
-// trailing stderr warning rather than aborting the batch.
-func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, int, error) {
+// downstream typed table is misconfigured. Failures are counted in the
+// result and surfaced via a trailing stderr warning rather than aborting
+// the batch.
+func (s *Store) UpsertBatchWithStats(resourceType string, items []json.RawMessage) (UpsertBatchResult, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	var result UpsertBatchResult
 	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, 0, fmt.Errorf("starting batch transaction: %w", err)
+		return result, fmt.Errorf("starting batch transaction: %w", err)
 	}
 	defer tx.Rollback()
 
-	var stored, skippedCount, extractFailures, typedFailures int
+	var skippedCount int
 	for i, item := range items {
 		var obj map[string]any
 		if err := json.Unmarshal(item, &obj); err != nil {
@@ -3992,27 +4010,27 @@ func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, 
 		id := extractBatchItemID(resourceType, obj)
 		if id == "" {
 			skippedCount++
-			extractFailures++
+			result.ExtractFailures++
 			continue
 		}
 
 		if resourceType == "capability_requests" {
 			item, err = normalizeCapabilityRequest(context.Background(), tx, obj, item)
 			if err != nil {
-				return stored, extractFailures, fmt.Errorf("normalizing capability request %s: %w", id, err)
+				return result, fmt.Errorf("normalizing capability request %s: %w", id, err)
 			}
 		}
 		if err := s.upsertGenericResourceTx(tx, resourceType, id, item); err != nil {
 			// Return the running stored count rather than zero so callers
 			// inspecting partial progress on failure see what already
 			// landed in earlier loop iterations.
-			return stored, extractFailures, fmt.Errorf("upserting %s/%s: %w", resourceType, id, err)
+			return result, fmt.Errorf("upserting %s/%s: %w", resourceType, id, err)
 		}
-		stored++
+		result.Stored++
 
 		savepoint := fmt.Sprintf("pp_typed_%d", i)
 		if _, err := tx.Exec("SAVEPOINT " + savepoint); err != nil {
-			return stored, extractFailures, fmt.Errorf("savepoint begin for %s/%s: %w", resourceType, id, err)
+			return result, fmt.Errorf("savepoint begin for %s/%s: %w", resourceType, id, err)
 		}
 
 		var typedErr error
@@ -4097,16 +4115,16 @@ func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, 
 
 		if typedErr != nil {
 			if _, rbErr := tx.Exec("ROLLBACK TO SAVEPOINT " + savepoint); rbErr != nil {
-				return stored, extractFailures, fmt.Errorf("rollback to savepoint for %s/%s (typed err: %w): %w", resourceType, id, typedErr, rbErr)
+				return result, fmt.Errorf("rollback to savepoint for %s/%s (typed err: %w): %w", resourceType, id, typedErr, rbErr)
 			}
 			if _, relErr := tx.Exec("RELEASE SAVEPOINT " + savepoint); relErr != nil {
-				return stored, extractFailures, fmt.Errorf("release savepoint after rollback for %s/%s: %w", resourceType, id, relErr)
+				return result, fmt.Errorf("release savepoint after rollback for %s/%s: %w", resourceType, id, relErr)
 			}
-			typedFailures++
+			result.TypedFailures++
 			continue
 		}
 		if _, err := tx.Exec("RELEASE SAVEPOINT " + savepoint); err != nil {
-			return stored, extractFailures, fmt.Errorf("release savepoint for %s/%s: %w", resourceType, id, err)
+			return result, fmt.Errorf("release savepoint for %s/%s: %w", resourceType, id, err)
 		}
 	}
 
@@ -4117,14 +4135,14 @@ func (s *Store) UpsertBatch(resourceType string, items []json.RawMessage) (int, 
 	}
 	// Surface typed-table failures without aborting the batch. Generic rows
 	// already committed; only the typed projection failed.
-	if typedFailures > 0 {
-		fmt.Fprintf(os.Stderr, "warning: %d/%d %s items: typed-table upsert failed; generic resources rows preserved\n", typedFailures, len(items), resourceType)
+	if result.TypedFailures > 0 {
+		fmt.Fprintf(os.Stderr, "warning: %d/%d %s items: typed-table upsert failed; generic resources rows preserved\n", result.TypedFailures, len(items), resourceType)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return 0, extractFailures, err
+		return UpsertBatchResult{ExtractFailures: result.ExtractFailures}, err
 	}
-	return stored, extractFailures, nil
+	return result, nil
 }
 
 type SyncStatus string

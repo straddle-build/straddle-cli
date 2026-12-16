@@ -3,14 +3,18 @@
 package cli
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -211,5 +215,211 @@ func TestAnalyticsDuringInterruptedSync(t *testing.T) {
 	analyticsOutput(t, path, "sync", "--resources", "payments", "--full")
 	if provenance()["complete"] != true {
 		t.Fatal("successful backfill did not clear interruption")
+	}
+}
+
+type pagedPayments struct {
+	server *httptest.Server
+	mu     sync.Mutex
+	seen   []url.Values
+}
+
+func (p *pagedPayments) requests() []url.Values {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]url.Values(nil), p.seen...)
+}
+
+func (p *pagedPayments) reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.seen = nil
+}
+
+// newPagedPayments serves pages[page_number-1] for /v1/payments and an empty
+// list past the end, recording each request's query.
+func newPagedPayments(t *testing.T, pages ...string) *pagedPayments {
+	t.Helper()
+	p := &pagedPayments{}
+	p.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		p.seen = append(p.seen, r.URL.Query())
+		p.mu.Unlock()
+		page := 1
+		if raw := r.URL.Query().Get("page_number"); raw != "" {
+			page, _ = strconv.Atoi(raw)
+		}
+		body := `[]`
+		if page >= 1 && page <= len(pages) {
+			body = pages[page-1]
+		}
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(p.server.Close)
+	isolateStoreScopeEnv(t, p.server.URL)
+	return p
+}
+
+func paymentsProvenance(t *testing.T, path string) (complete any, resource map[string]any) {
+	t.Helper()
+	p := decodeAPIEnvelope(t, analyticsOutput(t, path, "returns", "--agent"))["provenance"].(map[string]any)
+	return p["complete"], p["resources"].([]any)[0].(map[string]any)
+}
+
+func TestFilteredSyncCannotCertifyFullHistory(t *testing.T) {
+	const filter = "payments:payment_type=charge"
+	api := newPagedPayments(t, `{"data":[{"id":"p1"}],"next_cursor":"2"}`, `{"data":[{"id":"p2"}]}`)
+	runSync := func(path string, args ...string) store.SyncState {
+		t.Helper()
+		api.reset()
+		analyticsOutput(t, path, append([]string{"sync", "--resources", "payments"}, args...)...)
+		return readCheckpoint(t, path, api.server.URL, "payments")
+	}
+
+	t.Run("fresh store", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.db")
+		got := runSync(path, "--resource-param", filter)
+		if got.Status != "incomplete" || got.Reason != "filtered_sync" || got.LastCursor != "" || got.TotalCount != 2 {
+			t.Fatalf("filtered checkpoint = %+v", got)
+		}
+		for _, q := range api.requests() {
+			if q.Get("payment_type") != "charge" {
+				t.Fatalf("filter not sent: %v", q)
+			}
+		}
+		if complete, resource := paymentsProvenance(t, path); complete != false || resource["reason"] != "filtered_sync" {
+			t.Fatalf("analytics after filtered sync: complete=%v resource=%v", complete, resource)
+		}
+	})
+
+	t.Run("after complete sync", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.db")
+		if got := runSync(path); got.Status != "complete" {
+			t.Fatalf("unfiltered checkpoint = %+v", got)
+		}
+		if got := runSync(path, "--global-param", "payment_type=charge"); got.Status != "incomplete" || got.Reason != "filtered_sync" {
+			t.Fatalf("filtered checkpoint = %+v", got)
+		}
+		if got := runSync(path); got.Status != "complete" || got.Reason != "" {
+			t.Fatalf("unfiltered recovery = %+v", got)
+		}
+	})
+
+	t.Run("capped filter does not seed an unfiltered resume", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.db")
+		got := runSync(path, "--param", "payment_type=charge", "--max-pages", "1")
+		if got.Status != "capped" || got.Reason != "max_pages_cap_hit" || got.LastCursor != "" {
+			t.Fatalf("capped filtered checkpoint = %+v", got)
+		}
+		got = runSync(path)
+		requests := api.requests()
+		if len(requests) != 2 || requests[0].Get("page_number") != "" || requests[0].Has("payment_type") {
+			t.Fatalf("unfiltered run requests = %v", requests)
+		}
+		if got.Status != "complete" || got.TotalCount != 2 {
+			t.Fatalf("unfiltered checkpoint = %+v", got)
+		}
+	})
+
+	t.Run("resumable checkpoint is not resumed by a filter", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "data.db")
+		if got := runSync(path, "--max-pages", "1"); got.LastCursor != "2" {
+			t.Fatalf("capped checkpoint = %+v", got)
+		}
+		runSync(path, "--resource-param", filter)
+		if first := api.requests()[0]; first.Get("page_number") != "" {
+			t.Fatalf("filtered run resumed page %q", first.Get("page_number"))
+		}
+	})
+}
+
+func TestSyncFollowsAdvertisedTotalPages(t *testing.T) {
+	const (
+		first  = `{"data":[{"id":"a"},{"id":"b"}],"meta":{"page_number":1,"page_size":100,"total_pages":2}}`
+		second = `{"data":[{"id":"c"},{"id":"d"}],"meta":{"page_number":2,"page_size":100,"total_pages":2}}`
+	)
+	for _, tc := range []struct {
+		name, status, reason string
+		pages, args          []string
+		count, requests      int
+	}{
+		{"short pages", "complete", "", []string{first, second}, nil, 4, 2},
+		{"latest only", "capped", "latest_only_cap_hit", []string{first, second}, []string{"--latest-only"}, 2, 1},
+		{"single page", "complete", "", []string{`{"data":[{"id":"a"}],"meta":{"page_number":1,"total_pages":1}}`}, nil, 1, 1},
+		{"requested page size", "complete", "", []string{`[{"id":"a"},{"id":"b"}]`, `[{"id":"c"},{"id":"d"}]`},
+			[]string{"--resource-param", "payments:page_size=2"}, 4, 3},
+		{"requested page size latest only", "capped", "latest_only_cap_hit", []string{`[{"id":"a"},{"id":"b"}]`, `[{"id":"c"}]`},
+			[]string{"--resource-param", "payments:page_size=2", "--latest-only"}, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newPagedPayments(t, tc.pages...)
+			path := filepath.Join(t.TempDir(), "data.db")
+			analyticsOutput(t, path, append([]string{"sync", "--resources", "payments"}, tc.args...)...)
+			got := readCheckpoint(t, path, api.server.URL, "payments")
+			if string(got.Status) != tc.status || got.Reason != tc.reason || got.TotalCount != tc.count || len(api.requests()) != tc.requests {
+				t.Fatalf("checkpoint = %+v after %d requests", got, len(api.requests()))
+			}
+		})
+	}
+}
+
+func TestSyncTypedTableFailureIsIncomplete(t *testing.T) {
+	api := newPagedPayments(t, `[{"id":"good","status":"failed","amount":5},{"id":"bad","status":"failed","amount":7}]`)
+	path := filepath.Join(t.TempDir(), "data.db")
+	readCheckpoint(t, path, api.server.URL, "payments")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`CREATE TRIGGER reject_bad_payment BEFORE INSERT ON payments WHEN NEW.id = 'bad'
+		BEGIN SELECT RAISE(ABORT, 'typed insert rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	analyticsOutput(t, path, "sync", "--resources", "payments")
+	got := readCheckpoint(t, path, api.server.URL, "payments")
+	if got.Status != "incomplete" || got.Reason != "typed_upsert_failed" || got.LastCursor != "" || got.TotalCount != 2 {
+		t.Fatalf("checkpoint = %+v", got)
+	}
+	result := decodeAPIEnvelope(t, analyticsOutput(t, path, "returns", "--days", "0", "--agent"))
+	if result["count"] != float64(1) || result["provenance"].(map[string]any)["complete"] != false {
+		t.Fatalf("returns over a partial typed table: %v", result)
+	}
+}
+
+func TestDependentSyncCapMatchesFlatSync(t *testing.T) {
+	var capped atomic.Bool
+	capped.Store(true)
+	server := depTestServer(t, `[{"id":"acc1"}]`, func(string) (int, string) {
+		if capped.Load() {
+			return http.StatusOK, `{"data":[{"id":"cr1"}],"next_cursor":"2"}`
+		}
+		return http.StatusOK, `[{"id":"cr1"}]`
+	})
+	defer server.Close()
+	isolateStoreScopeEnv(t, server.URL)
+	path := filepath.Join(t.TempDir(), "data.db")
+	dependentErrors := func() any {
+		t.Helper()
+		return decodeAPIEnvelope(t, analyticsOutput(t, path, "returns", "--agent"))["provenance"].(map[string]any)["dependent_errors"]
+	}
+
+	analyticsOutput(t, path, "sync", "--resources", "accounts,payments", "--concurrency", "1", "--max-pages", "1")
+	got := readCheckpoint(t, path, server.URL, "capability_requests")
+	if got.Status != "capped" || got.Reason != "max_pages_cap_hit" || got.TotalCount != 1 {
+		t.Fatalf("dependent checkpoint = %+v", got)
+	}
+	deps := dependentErrors().([]any)
+	if dep := deps[0].(map[string]any); len(deps) != 1 || dep["resource"] != "capability_requests" || dep["status"] != "capped" || dep["reason"] != "max_pages_cap_hit" {
+		t.Fatalf("dependent errors = %v", deps)
+	}
+
+	capped.Store(false)
+	analyticsOutput(t, path, "sync", "--resources", "capability_requests")
+	if got := readCheckpoint(t, path, server.URL, "capability_requests"); got.Status != "complete" || got.Reason != "" || got.TotalCount != 1 {
+		t.Fatalf("uncapped dependent checkpoint = %+v", got)
+	}
+	if deps := dependentErrors(); deps != nil {
+		t.Fatalf("dependent errors after a full pass = %v", deps)
 	}
 }
