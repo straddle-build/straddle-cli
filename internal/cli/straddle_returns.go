@@ -33,11 +33,12 @@ type returnOffender struct {
 }
 
 type returnsResult struct {
-	WindowDays int              `json:"window_days"`
-	Count      int              `json:"count"`
-	Total      int64            `json:"total"`
-	Returns    []returnEntry    `json:"returns,omitempty"`
-	Offenders  []returnOffender `json:"offenders,omitempty"`
+	WindowDays int                 `json:"window_days"`
+	Count      int                 `json:"count"`
+	Total      int64               `json:"total"`
+	Returns    []returnEntry       `json:"returns,omitempty"`
+	Offenders  []returnOffender    `json:"offenders,omitempty"`
+	Provenance analyticsProvenance `json:"provenance"`
 }
 
 func returnReason(d straddleStatusDetails) string {
@@ -106,7 +107,14 @@ func newReturnsCmd(flags *rootFlags) *cobra.Command {
 			for _, e := range entries {
 				total += e.Amount
 			}
-			result := returnsResult{WindowDays: days, Count: len(entries), Total: total}
+			prov, err := loadAnalyticsProvenance(cmd, flags, db, "payments")
+			if err != nil {
+				return err
+			}
+			if !straddleWantsJSON(cmd, flags) {
+				prov.print(cmd.OutOrStdout(), dbPath)
+			}
+			result := returnsResult{WindowDays: days, Count: len(entries), Total: total, Provenance: prov}
 
 			if repeatOffenders {
 				byPaykey := map[string]*returnOffender{}
@@ -140,7 +148,7 @@ func newReturnsCmd(flags *rootFlags) *cobra.Command {
 				})
 				result.Offenders = offenders
 				if straddleWantsJSON(cmd, flags) {
-					return flags.printJSON(cmd, result)
+					return printAnalyticsJSON(cmd, flags, result)
 				}
 				w := cmd.OutOrStdout()
 				if len(offenders) == 0 {
@@ -174,7 +182,7 @@ func newReturnsCmd(flags *rootFlags) *cobra.Command {
 			})
 			result.Returns = entries
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
 			if len(entries) == 0 {
