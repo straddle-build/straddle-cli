@@ -808,13 +808,17 @@ func TestEventsTailSignedMetadataOnly(t *testing.T) {
 	}))
 	defer receiver.Close()
 	args := []string{"--json", "--metadata-only", "--forward-to", receiver.URL + "/hook?key=appsk_example.us", "--write-env", path}
-	if _, warn, err := runEventsTail(t, ctx, append(args, "--dry-run")...); err != nil || strings.Contains(warn, "appsk_") {
-		t.Fatalf("dry run: %v %s", err, warn)
+	out, warn, err := runEventsTail(t, ctx, append(args, "--dry-run")...)
+	var plan struct {
+		ForwardTo string `json:"forward_to"`
+	}
+	if err != nil || json.Unmarshal([]byte(out), &plan) != nil || plan.ForwardTo != receiver.URL+"/hook?[REDACTED]" || strings.Contains(out+warn, "appsk_") {
+		t.Fatalf("dry run: %v %q %q", err, out, warn)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("dry run created secret")
 	}
-	out, warn, err := runEventsTail(t, ctx, args...)
+	out, warn, err = runEventsTail(t, ctx, args...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -861,5 +865,30 @@ func TestEventsTailMissingMessageID(t *testing.T) {
 		if d.verified != nil || d.header.Get("webhook-id") != "msg_offset_7" {
 			t.Fatal("bad fallback ID or signature")
 		}
+	}
+}
+
+func TestLoopbackClientRefusesNonLoopbackAddress(t *testing.T) {
+	client := loopbackClient(time.Second)
+	defer client.CloseIdleConnections()
+	// The dial check runs before connect, so nothing is sent to TEST-NET-1.
+	resp, err := client.Post("http://192.0.2.1/hook", "application/json", strings.NewReader("{}"))
+	if err == nil {
+		resp.Body.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "refusing to forward outside loopback") {
+		t.Fatalf("non-loopback address: %v", err)
+	}
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer local.Close()
+	resp, err = client.Post(local.URL, "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("loopback address: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("loopback address: HTTP %d", resp.StatusCode)
 	}
 }

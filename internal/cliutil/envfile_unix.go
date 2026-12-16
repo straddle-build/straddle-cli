@@ -9,6 +9,9 @@ import (
 	"syscall"
 )
 
+// The lock openEnvFile takes must cover the rename.
+const holdEnvFileThroughRename = true
+
 func openEnvFile(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) // #nosec G304 -- explicit --write-env path, checked against Lstat before reading.
 	if err != nil {

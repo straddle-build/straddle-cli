@@ -3,6 +3,7 @@
 package cliutil
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -41,8 +42,12 @@ func WriteEnvSecret(path, key, value string, force bool) error {
 		if err != nil {
 			return err
 		}
-		defer f.Close()
 		contents, err = readEnvFile(f, original)
+		if holdEnvFileThroughRename {
+			defer f.Close()
+		} else {
+			_ = f.Close()
+		}
 		if err != nil {
 			return err
 		}
@@ -50,18 +55,22 @@ func WriteEnvSecret(path, key, value string, force bool) error {
 		return err
 	}
 
-	assignment := regexp.MustCompile(`^([ \t]*(?:export[ \t]+)?` + key + `[ \t]*=[ \t]*)(.*?)((?:[ \t]+#[^\r\n]*|[ \t]*)\r?\n?)$`)
+	assignment := regexp.MustCompile(`^([ \t]*(?:export[ \t]+)?` + key + `[ \t]*=)([ \t]*)(.*?)((?:[ \t]+#[^\r\n]*|[ \t]*)\r?\n?)$`)
 	var out strings.Builder
 	found := false
 	for line := range strings.SplitAfterSeq(contents, "\n") {
 		if parts := assignment.FindStringSubmatch(line); parts != nil {
-			if !force && parts[2] != "" && parts[2] != `""` && parts[2] != `''` {
+			head, gap, current, tail := parts[1], parts[2], parts[3], parts[4]
+			if strings.HasPrefix(current, "#") {
+				// "KEY= # note" is an empty value with a comment, which
+				// stays a comment only while whitespace precedes it.
+				gap, current, tail = "", "", cmp.Or(gap, " ")+current+tail
+			}
+			if !force && current != "" && current != `""` && current != `''` {
 				return ErrEnvKeyExists
 			}
 			found = true
-			out.WriteString(parts[1])
-			out.WriteString(value)
-			out.WriteString(parts[3])
+			out.WriteString(head + gap + value + tail)
 		} else {
 			out.WriteString(line)
 		}

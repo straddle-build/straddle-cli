@@ -24,6 +24,11 @@ func TestWriteEnvSecret(t *testing.T) {
 		{"refuse", key + "=old\n", key + "=old\n", false, true},
 		{"duplicate", key + "=\nexport " + key + " = old\n", key + "=\nexport " + key + " = old\n", false, true},
 		{"replace", "# keep\r\nexport " + key + " = old # local\r\nOTHER=x", "# keep\r\nexport " + key + " = new # local\r\nOTHER=x", true, false},
+		{"empty with comment", key + "= # local\n", key + "=new # local\n", false, false},
+		{"force empty with comment", key + "= # local\n", key + "=new # local\n", true, false},
+		{"empty with comment and CRLF", "export " + key + " = # local\r\nOTHER=x", "export " + key + " =new # local\r\nOTHER=x", false, false},
+		{"empty with unspaced comment", key + "=#local\n", key + "=new #local\n", false, false},
+		{"refuse with comment", key + "=old # local\n", key + "=old # local\n", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), ".env")
