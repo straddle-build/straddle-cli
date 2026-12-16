@@ -43,6 +43,18 @@ func TestRedactCredentials(t *testing.T) {
 			input: "err Basic azpr here",
 			want:  "err [REDACTED] here",
 		},
+		{"webhook secret", "bad whsec_ab+/cd-_==.", "bad [REDACTED]."},
+		{"application key", "bad appsk_ab-_cd.us.", "bad [REDACTED]."},
+		{"basic webhook secret", "Basic whsec_example", "[REDACTED]"},
+		{"bearer application key", "Bearer appsk_example.us", "[REDACTED]"},
+		{"query webhook secret", "?key=whsec_example%3D", "?[REDACTED]"},
+		{"basic application key", "Basic appsk_example.us", "[REDACTED]"},
+		{"query application key", "?key=appsk_example.eu", "?[REDACTED]"},
+		{"percent-encoded webhook secret", "?secret=whsec_ab%2Bcd%2Fef%3D%3D", "?secret=[REDACTED]"},
+		{"percent-encoded application key", "?token=appsk_foo%2Bbar.us", "?token=[REDACTED]"},
+		{"percent-encoded secret before another parameter", "?secret=whsec_ab%2Bcd%3D&next=1", "?secret=[REDACTED]&next=1"},
+		{"percent-encoded secret before punctuation", "bad ?secret=whsec_ab%2Bcd%3D.", "bad ?secret=[REDACTED]."},
+		{"bearer webhook secret", "Bearer whsec_example==", "[REDACTED]"},
 		{"contract paykey", "bad pk_test_example_bank_account.", "bad [REDACTED]."},
 		{"masked contract paykey", "bad pk_test_****_bank_account.", "bad [REDACTED]."},
 		{"live paykey", "bad pk_live_example_bank_account.", "bad [REDACTED]."},
@@ -146,6 +158,22 @@ func TestSanitizeErrorBody(t *testing.T) {
 		secretPart string
 		wantExact  string
 	}{
+		{
+			name:      "webhook secret straddling byte 200",
+			input:     strings.Repeat("a", 194) + " whsec_ab+/cd== tail",
+			wantExact: strings.Repeat("a", 194) + " [REDA...",
+		},
+		{
+			name:      "application key straddling byte 200",
+			input:     strings.Repeat("a", 194) + " appsk_example.us tail",
+			wantExact: strings.Repeat("a", 194) + " [REDA...",
+		},
+		{
+			name:       "percent-encoded webhook secret straddling byte 200",
+			input:      strings.Repeat("a", 185) + " whsec_ab%2Bcd%2Fef%3D%3D tail",
+			secretPart: "%2B",
+			wantExact:  strings.Repeat("a", 185) + " [REDACTED] tai...",
+		},
 		{
 			name:       "sk_test straddling byte 200",
 			input:      strings.Repeat("a", 194) + " sk_test_synthetic_000001 tail",

@@ -466,11 +466,15 @@ command straddle events
 command straddle events tail
   --account-id type=string default="" usage="Only show events for this account ID; the consumer still moves past other accounts' events"
   --consumer type=string default="straddle-cli" usage="Consumer ID that keeps this reader's position; use a different one per terminal or teammate (letters, digits, '.', '_', '-'; at most 64)"
-  --forward-to type=string default="" usage="POST each event's payload to this URL in order before showing it; a failing URL is retried and nothing after it is committed"
+  --force type=bool default="false" usage="Replace an existing signing secret in --write-env"
+  --forward-to type=string default="" usage="Sign and POST each payload to a loopback URL in order; retry failures before committing"
   --from-now type=bool default="false" usage="Start a new consumer at the newest event instead of replaying retained history (a consumer with a position always resumes)"
   --help type=bool default="false" usage="help for tail"
   --interval type=duration default="2s" usage="Wait between polls once caught up; failed requests retry after this, doubling up to 30s"
+  --metadata-only type=bool default="false" usage="Omit payloads from NDJSON and show event and resource metadata instead"
   --polling-url type=string default="" usage="Polling endpoint URL with {consumer_id} (overrides STRADDLE_POLLING_URL and polling_url in config.toml)"
+  --secret-stdin type=bool default="false" usage="Read the whsec_ signing secret from stdin instead of STRADDLE_WEBHOOK_SECRET"
+  --write-env type=string default="" usage="Save STRADDLE_WEBHOOK_SECRET to this env file (generate a secret if none is configured)"
 command straddle expiring
   --days type=int default="14" usage="Flag paykeys expiring within this many days"
   --db type=string default="" usage="Database path"
@@ -960,10 +964,12 @@ command straddle webhook
 command straddle webhook fire
   --duplicate type=bool default="false" usage="Redeliver each message with the same message ID and event_id; the receiver must answer 2xx both times"
   --event type=stringSlice default="[paykey.review,paykey.active,charge.paid,charge.reversed,payout.paid]" usage="Events to send, in order; repeat or comma-separate (choose from paykey.review, paykey.active, charge.paid, charge.reversed, payout.paid)"
+  --force type=bool default="false" usage="Replace an existing signing secret in --write-env"
   --format type=string default="standard" usage="Endpoint type: standard (one event per request, webhook-* headers) or fifo (one ordered batch, svix-* headers)"
   --help type=bool default="false" usage="help for fire"
   --invalid-signature type=bool default="false" usage="Also send a new message with a tampered signature; the receiver must reject it with 4xx"
   --secret-stdin type=bool default="false" usage="Read the whsec_ signing secret from stdin instead of STRADDLE_WEBHOOK_SECRET"
+  --write-env type=string default="" usage="Save STRADDLE_WEBHOOK_SECRET to this env file (generate a secret if none is configured)"
 command straddle which
   --help type=bool default="false" usage="help for which"
   --limit type=int default="3" usage="Maximum number of matches to return"
