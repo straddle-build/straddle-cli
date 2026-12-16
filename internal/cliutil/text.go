@@ -80,10 +80,10 @@ func LooksLikeAuthError(msg string) bool {
 // so "Bearer eyJ..." redacts as one "[REDACTED]" rather than "Bearer [REDACTED]".
 const basicValuePattern = `[a-z0-9_*+/=-]+(?:\.[a-z0-9_*+/=-]+)*`
 
-// URLs carry the +, / and = of a base64 secret as percent escapes.
-const secretValuePattern = `(?:[a-z0-9_*+/=-]|%[0-9a-f]{2})+(?:\.(?:[a-z0-9_*+/=-]|%[0-9a-f]{2})+)*`
+// URLs carry the +, / and = of a base64 value as percent escapes.
+const encodedValuePattern = `(?:[a-z0-9_*+/=-]|%[0-9a-f]{2})+(?:\.(?:[a-z0-9_*+/=-]|%[0-9a-f]{2})+)*`
 
-var credPatterns = regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization\s*:\s*)?\bbasic\s+` + basicValuePattern + `|\bbearer\s+[a-z0-9.*_+/=-]+|key=(?:[a-z0-9.*_+/=-]|%[0-9a-f]{2})+|\b(?:whsec|appsk)_` + secretValuePattern + `|\bsk_(?:live|test)_[a-z0-9_-]+|\bsk-[a-z0-9]{8,}|\bpk_(?:live|test)_[a-z0-9_*-]+|\bpk1\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*={0,2}|(?-i:\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}={0,2})|\b[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}={0,2}`)
+var credPatterns = regexp.MustCompile(`(?i)(?:(?:proxy-)?authorization\s*:\s*)?\bbasic\s+` + basicValuePattern + `|\bbearer\s+[a-z0-9.*_+/=-]+|key=(?:[a-z0-9.*_+/=-]|%[0-9a-f]{2})+|\b(?:whsec|appsk)_` + encodedValuePattern + `|\bsk_(?:live|test)_[a-z0-9_-]+|\bsk-[a-z0-9]{8,}|\bpk_(?:live|test)_[a-z0-9_*-]+|\bpk1\.[a-z0-9_-]+(?:\.[a-z0-9_-]+)*={0,2}|(?-i:\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}={0,2})|\b[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}\.[a-z0-9_-]{20,}={0,2}`)
 
 var basicHeaderPrefix = regexp.MustCompile(`(?i)^((?:(?:proxy-)?authorization\s*:\s*)?)basic\s+(` + basicValuePattern + `)$`)
 

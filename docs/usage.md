@@ -218,19 +218,22 @@ The CLI uses the following exit codes.
 
 Get the notification polling URL and token from the Straddle dashboard. Use the sandbox endpoint for development. Set `STRADDLE_POLLING_URL` to the URL containing `{consumer_id}` and `STRADDLE_POLLING_TOKEN` to its token. Alternatively, save `polling_url` and `polling_token` in `config.toml`.
 
-Read new events and forward their payloads to a local handler:
+Read new events and forward each one, signed, to a local handler:
 
 ```sh
-straddle events tail --consumer local-handler --from-now --forward-to http://localhost:3000/webhooks
+straddle events tail --consumer local-handler --from-now \
+  --forward-to http://localhost:3000/webhooks --write-env .env
 ```
+
+`--forward-to` accepts only a loopback URL (`localhost`, `127.0.0.1`, or `::1`) and signs each delivery with Standard Webhooks `webhook-*` headers, so the handler can verify it the way it verifies a Straddle webhook. The signing secret comes from `STRADDLE_WEBHOOK_SECRET`, or from standard input with `--secret-stdin`. `--write-env .env` saves the secret to that file as `STRADDLE_WEBHOOK_SECRET` for the handler to load, and generates one when none is set. It does not replace a secret already in the file. On later runs, set `STRADDLE_WEBHOOK_SECRET` to the saved value and omit `--write-env`, or pass `--force` to replace the saved secret.
 
 The polling token authenticates the notification endpoint separately from `STRADDLE_API_KEY`. `--polling-url` overrides the environment and saved URL. Use a distinct consumer name for each terminal or teammate.
 
 A new consumer replays retained history unless you pass `--from-now`. A consumer with a saved position always resumes there. `--account-id` filters displayed events; the consumer still advances past other accounts' events.
 
-Tail processes events in order and commits the consumer position after printing or forwarding. A failing forwarding target retries with increasing delays, starting at `--interval` and capped at 30 seconds. Later events stay uncommitted during that retry.
+Tail processes events in order and commits the consumer position after printing or forwarding. A forwarding target fails when it answers anything other than 2xx, including a redirect. Tail retries it with increasing delays, starting at `--interval` and capped at 30 seconds. Later events stay uncommitted during that retry.
 
-Terminal output shows one event per line. Piped output, `--json`, and `--agent` produce newline-delimited JSON with `offset`, `timestamp`, `event_type`, and `payload`. Forwarding also adds `forward_status`.
+Terminal output shows one event per line. Piped output, `--json`, and `--agent` produce newline-delimited JSON with `offset`, `timestamp`, `event_type`, and `payload`. Forwarding also adds `forward_status`. Payloads can contain paykeys and personal data. `--metadata-only` replaces `payload` with `id`, `event_id`, `account_id`, `resource_id`, and `status`; forwarded deliveries still carry the full payload.
 
 ## Browse and call API endpoints
 

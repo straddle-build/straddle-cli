@@ -98,8 +98,10 @@ These capabilities aren't available in any other tool for this API.
   _Use to confirm a charge or payout changed state (created, paid, returned) from the terminal, or to test a local webhook handler, without deploying a public receiver._
 
   ```bash
-  straddle events tail --from-now --forward-to http://localhost:3000/webhooks
+  straddle events tail --from-now --forward-to http://localhost:3000/webhooks --write-env .env
   ```
+
+  `--forward-to` accepts only a loopback URL and signs each delivery with `webhook-*` headers. The secret comes from `STRADDLE_WEBHOOK_SECRET`, or stdin with `--secret-stdin`. `--write-env .env` saves it for the handler and generates one when none is set; it refuses to replace a saved secret without `--force`, so later runs export the saved value instead. Add `--metadata-only` to replace each NDJSON `payload`, which can contain paykeys and personal data, with event and resource metadata.
 
 ### Full API coverage
 - **`api`** - Browse hidden API interfaces or call a raw API path with the same auth, account scoping, dry-run, verify, output, and redaction behavior as the friendly commands.
