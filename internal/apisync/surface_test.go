@@ -633,6 +633,92 @@ paths:
 	}
 }
 
+func TestDeriveSurfacesSchemaAncestors(t *testing.T) {
+	t.Parallel()
+	const spec = `
+openapi: 3.1.0
+components:
+  schemas:
+    Base:
+      type: object
+      properties:
+        audit: {$ref: "#/components/schemas/Audit"}
+    Audit:
+      type: object
+      properties:
+        actor: {type: string}
+    Node:
+      type: object
+      properties:
+        child: {$ref: "#/components/schemas/Node"}
+    Wrapped:
+      type: object
+      properties:
+        child: {allOf: [{$ref: "#/components/schemas/Wrapped"}, {description: next}]}
+    A:
+      type: object
+      properties:
+        b: {$ref: "#/components/schemas/B"}
+    B:
+      type: object
+      properties:
+        a: {$ref: "#/components/schemas/A"}
+    Tree:
+      type: array
+      items: {$ref: "#/components/schemas/Tree"}
+paths:
+  /v1/widgets:
+    post:
+      operationId: createWidget
+      tags: [widgets]
+      requestBody:
+        content:
+          application/json:
+            schema: `
+	const siblings = `{allOf: [{$ref: "#/components/schemas/Base"}, {$ref: "#/components/schemas/Audit"}]}`
+	for _, tc := range []struct {
+		name, schema, prefix string
+	}{
+		{"root siblings", siblings, ""},
+		{"nested siblings", `{type: object, properties: {meta: ` + siblings + `}}`, "meta"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			surfaces, unsupported, err := DeriveSurfaces(writeSurfaceSpec(t, spec+tc.schema))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := requireSingleSupportedSurface(t, surfaces, unsupported)
+			for _, field := range []string{"actor", "audit-actor"} {
+				name := field
+				if tc.prefix != "" {
+					name = tc.prefix + "-" + field
+				}
+				requireFlag(t, got, surface.Flag{Name: name, In: surface.InBody, Key: "/" + strings.ReplaceAll(name, "-", "/"), Kind: surface.KindString})
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, schema, cycle string
+	}{
+		{"direct", `{$ref: "#/components/schemas/Node"}`, "Node at /child"},
+		{"wrapped", `{$ref: "#/components/schemas/Wrapped"}`, "Wrapped at /child"},
+		{"mutual", `{allOf: [{$ref: "#/components/schemas/A"}, {$ref: "#/components/schemas/B"}]}`, "A at /b/a"},
+		{"array", `{$ref: "#/components/schemas/Tree"}`, "Tree at /"},
+		{"nested array", `{type: object, properties: {tree: {$ref: "#/components/schemas/Tree"}}}`, "Tree at /tree"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, unsupported, err := DeriveSurfaces(writeSurfaceSpec(t, spec+tc.schema))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "recursive schema reference #/components/schemas/" + tc.cycle
+			if len(unsupported) != 1 || !surfaceReasonContains(unsupported[0].Reasons, want) {
+				t.Fatalf("unsupported = %#v, want %q", unsupported, want)
+			}
+		})
+	}
+}
+
 func TestDriftSpecsReportsReferencedSchemaFieldChanges(t *testing.T) {
 	t.Parallel()
 
