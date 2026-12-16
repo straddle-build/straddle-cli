@@ -31,6 +31,14 @@ type pipelineResult struct {
 	ByStatus        []pipelineStatusGroup `json:"by_status"`
 	CancelableCount int                   `json:"cancelable_count"`
 	CancelableTotal int64                 `json:"cancelable_total"`
+	Provenance      analyticsProvenance   `json:"provenance"`
+}
+
+type pipelineCancelableResult struct {
+	CancelableCount int                 `json:"cancelable_count"`
+	CancelableTotal int64               `json:"cancelable_total"`
+	Payments        []pipelineEntry     `json:"payments"`
+	Provenance      analyticsProvenance `json:"provenance"`
 }
 
 func newPipelineCmd(flags *rootFlags) *cobra.Command {
@@ -44,9 +52,13 @@ func newPipelineCmd(flags *rootFlags) *cobra.Command {
 		Long: "Group synced charges and payouts by lifecycle status. Payments in\n" +
 			"created, scheduled, or on_hold can still be held/released/cancelled;\n" +
 			"once a payment reaches pending it is locked. Use --cancelable to list\n" +
-			"only the payments you can still act on before a cutoff.",
+			"only the payments you can still act on before a cutoff.\n\n" +
+			"With --cancelable, JSON output is an object: the rows are under payments,\n" +
+			"beside cancelable_count, cancelable_total, and provenance. --select\n" +
+			"projects each row and --csv prints the rows alone.",
 		Example: "  straddle pipeline --json\n" +
-			"  straddle pipeline --cancelable --json --select id,type,status,amount",
+			"  straddle pipeline --cancelable --json --select id,type,status,amount\n" +
+			"  straddle pipeline --cancelable --csv",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if dryRunOK(flags) {
 				return nil
@@ -62,16 +74,34 @@ func newPipelineCmd(flags *rootFlags) *cobra.Command {
 				return fmt.Errorf("loading payments: %w", err)
 			}
 
+			prov, err := loadAnalyticsProvenance(cmd, flags, db, "payments")
+			if err != nil {
+				return err
+			}
+			if !straddleWantsJSON(cmd, flags) {
+				prov.print(cmd.OutOrStdout(), dbPath)
+			}
+
 			if cancelableOnly {
 				entries := make([]pipelineEntry, 0)
+				var total int64
 				for _, p := range payments {
 					if isCancelableStatus(p.Status) {
+						total += p.Amount
 						entries = append(entries, pipelineEntry{ID: p.ID, Type: p.PaymentType, Status: p.Status, Amount: p.Amount, Cancelable: true})
 					}
 				}
 				sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
-				if straddleWantsJSON(cmd, flags) {
+				if flags.csv {
+					// CSV holds only rows, so an incomplete sync is reported on
+					// stderr instead of in a provenance field.
+					if !prov.Complete && !flags.quiet {
+						prov.print(cmd.ErrOrStderr(), dbPath)
+					}
 					return flags.printJSON(cmd, entries)
+				}
+				if straddleWantsJSON(cmd, flags) {
+					return printAnalyticsJSON(cmd, flags, pipelineCancelableResult{CancelableCount: len(entries), CancelableTotal: total, Payments: entries, Provenance: prov})
 				}
 				w := cmd.OutOrStdout()
 				if len(entries) == 0 {
@@ -105,7 +135,7 @@ func newPipelineCmd(flags *rootFlags) *cobra.Command {
 				statuses = append(statuses, s)
 			}
 			sort.Strings(statuses)
-			result := pipelineResult{CancelableCount: cancelableCount, CancelableTotal: cancelableTotal}
+			result := pipelineResult{CancelableCount: cancelableCount, CancelableTotal: cancelableTotal, Provenance: prov}
 			for _, s := range statuses {
 				result.ByStatus = append(result.ByStatus, *byStatus[s])
 			}
@@ -113,7 +143,7 @@ func newPipelineCmd(flags *rootFlags) *cobra.Command {
 				result.ByStatus = []pipelineStatusGroup{}
 			}
 			if straddleWantsJSON(cmd, flags) {
-				return flags.printJSON(cmd, result)
+				return printAnalyticsJSON(cmd, flags, result)
 			}
 			w := cmd.OutOrStdout()
 			if len(result.ByStatus) == 0 {

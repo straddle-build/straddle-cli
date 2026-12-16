@@ -179,6 +179,12 @@ Reconciliation matches payments to funding events. Pipeline groups payment statu
 
 Returns groups failed and reversed payments with their recorded reason codes. Cashflow groups charge and payout volume by each payment's creation date, including days with no activity. Review queue sorts customers and paykeys awaiting review by age. Expiring identifies paykeys near expiry and blocked paykeys eligible for unblocking.
 
+Each JSON report includes a `provenance` object. It names the profile, environment, and acting account the report read, gives the sync status of each resource behind the report, and sets `complete`. When `complete` is `false`, the totals cover only part of the synced history. `--select` keeps `provenance` beside the fields you choose. In a terminal, the report prints the same scope, and an incomplete report prints the `straddle sync` command that refreshes that scope.
+
+A resource is complete only after a sync reads every page of its unfiltered list. A sync that stops at `--max-pages` or `--latest-only` before the last page, or that sends a query filter such as `--resource-param payments:payment_type=charge`, leaves the resource incomplete until a full sync finishes.
+
+`pipeline --cancelable --json` returns the payment rows under `payments`, with `cancelable_count`, `cancelable_total`, and `provenance`. `--select id,status,amount` projects each row. `--csv` prints the rows alone and reports an incomplete sync on stderr.
+
 ## Choose output and handle errors
 
 Use `--json` for structured output, `--compact` for fewer fields, or `--select id,status` to choose fields on each returned resource. A selector that matches nothing reports the mismatch. Envelope paths such as `results.id` are not resource selectors.
@@ -212,19 +218,22 @@ The CLI uses the following exit codes.
 
 Get the notification polling URL and token from the Straddle dashboard. Use the sandbox endpoint for development. Set `STRADDLE_POLLING_URL` to the URL containing `{consumer_id}` and `STRADDLE_POLLING_TOKEN` to its token. Alternatively, save `polling_url` and `polling_token` in `config.toml`.
 
-Read new events and forward their payloads to a local handler:
+Read new events and forward each one, signed, to a local handler:
 
 ```sh
-straddle events tail --consumer local-handler --from-now --forward-to http://localhost:3000/webhooks
+straddle events tail --consumer local-handler --from-now \
+  --forward-to http://localhost:3000/webhooks --write-env .env
 ```
+
+`--forward-to` accepts only a loopback URL (`localhost`, `127.0.0.1`, or `::1`) and signs each delivery with Standard Webhooks `webhook-*` headers, so the handler can verify it the way it verifies a Straddle webhook. The signing secret comes from `STRADDLE_WEBHOOK_SECRET`, or from standard input with `--secret-stdin`. `--write-env .env` saves the secret to that file as `STRADDLE_WEBHOOK_SECRET` for the handler to load, and generates one when none is set. It does not replace a secret already in the file. On later runs, set `STRADDLE_WEBHOOK_SECRET` to the saved value and omit `--write-env`, or pass `--force` to replace the saved secret.
 
 The polling token authenticates the notification endpoint separately from `STRADDLE_API_KEY`. `--polling-url` overrides the environment and saved URL. Use a distinct consumer name for each terminal or teammate.
 
 A new consumer replays retained history unless you pass `--from-now`. A consumer with a saved position always resumes there. `--account-id` filters displayed events; the consumer still advances past other accounts' events.
 
-Tail processes events in order and commits the consumer position after printing or forwarding. A failing forwarding target retries with increasing delays, starting at `--interval` and capped at 30 seconds. Later events stay uncommitted during that retry.
+Tail processes events in order and commits the consumer position after printing or forwarding. A forwarding target fails when it answers anything other than 2xx, including a redirect. Tail retries it with increasing delays, starting at `--interval` and capped at 30 seconds. Later events stay uncommitted during that retry.
 
-Terminal output shows one event per line. Piped output, `--json`, and `--agent` produce newline-delimited JSON with `offset`, `timestamp`, `event_type`, and `payload`. Forwarding also adds `forward_status`.
+Terminal output shows one event per line. Piped output, `--json`, and `--agent` produce newline-delimited JSON with `offset`, `timestamp`, `event_type`, and `payload`. Forwarding also adds `forward_status`. Payloads can contain paykeys and personal data. `--metadata-only` replaces `payload` with `id`, `event_id`, `account_id`, `resource_id`, and `status`; forwarded deliveries still carry the full payload.
 
 ## Browse and call API endpoints
 

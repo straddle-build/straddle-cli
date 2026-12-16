@@ -14,11 +14,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -805,6 +807,60 @@ func TestWebhookFireHonorsTimeout(t *testing.T) {
 	}
 	if len(report.Deliveries) != 1 || report.Deliveries[0].Pass || report.Deliveries[0].Status != 0 || !strings.Contains(report.Deliveries[0].Error, "Timeout") {
 		t.Fatalf("report = %+v, want a timed-out delivery", report)
+	}
+}
+
+func TestWebhookFireWriteEnv(t *testing.T) {
+	setupWebhookFire(t)
+	t.Setenv(webhookSecretEnv, "")
+	path := filepath.Join(t.TempDir(), ".env")
+	var received atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received.Add(1)
+		file, err := os.ReadFile(path)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(500)
+			return
+		}
+		secret := strings.TrimPrefix(strings.TrimSpace(string(file)), webhookSecretEnv+"=")
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !strings.HasPrefix(secret, "whsec_") || verifyStandardWebhook(secret, "webhook", r.Header, body) != nil {
+			t.Error("delivery did not verify against saved secret")
+		}
+	}))
+	defer server.Close()
+	fire := func(stdin string, args ...string) error {
+		t.Helper()
+		out, warn, err := runRootForAPITest(t, append([]string{"webhook", "fire", server.URL, "--event", "charge.paid", "--json"}, args...), stdin)
+		if strings.Contains(out+warn, "whsec_") || strings.Contains(strings.ReplaceAll(out+warn, "v1,****", ""), "v1,") {
+			t.Fatal("secret or signature in output")
+		}
+		return err
+	}
+	if err := fire("", "--force"); err == nil {
+		t.Fatal("accepted --force alone")
+	}
+	if err := fire("", "--dry-run", "--write-env", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("dry run wrote file")
+	}
+	if err := fire("", "--write-env", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := fire("", "--write-env", path); err == nil {
+		t.Fatal("replaced existing secret")
+	}
+	if err := fire(webhookTestSecret+"\n", "--secret-stdin", "--write-env", path, "--force"); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != webhookSecretEnv+"="+webhookTestSecret+"\n" {
+		t.Fatal("did not save stdin secret")
+	}
+	if n := received.Load(); n != 2 {
+		t.Fatalf("received %d deliveries, want 2", n)
 	}
 }
 

@@ -104,6 +104,57 @@ func TestSelectWithoutMatchKeepsCompletedWriteResult(t *testing.T) {
 	}
 }
 
+func TestSelectReportsAfterPost(t *testing.T) {
+	for _, tc := range []struct {
+		format, selector string
+	}{
+		{"--json", "no_such_field"},
+		{"--csv", "no_such_field"},
+		{"--json", "verified"},
+	} {
+		t.Run(tc.format+"/"+tc.selector, func(t *testing.T) {
+			isolateAPIConfig(t)
+			t.Setenv("STRADDLE_API_KEY", "test_key")
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != "POST" || r.URL.Path != "/v1/reports/total_customers_by_status" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"meta":{"api_request_id":"r1"},"data":{"verified":12,"pending":3}}`))
+			}))
+			defer server.Close()
+			t.Setenv("STRADDLE_BASE_URL", server.URL)
+
+			var stdout string
+			var err error
+			stderr := captureStderr(t, func() {
+				stdout, _, err = runRootForAPITest(t, []string{"reports", tc.format, "--select", tc.selector}, "")
+			})
+			if calls.Load() != 1 || err != nil {
+				t.Fatalf("reports made %d calls, err = %v", calls.Load(), err)
+			}
+			report := decodeAPIEnvelope(t, stdout)
+			if tc.format == "--json" {
+				report, _ = report["results"].(map[string]any)
+			}
+			meta, _ := report["meta"].(map[string]any)
+			data, _ := report["data"].(map[string]any)
+			if meta["api_request_id"] != "r1" || data["verified"] != float64(12) {
+				t.Fatalf("missing request ID or verified count: %s", stdout)
+			}
+			if tc.selector == "verified" {
+				if len(data) != 1 || stderr != "" {
+					t.Fatalf("wanted only verified without a warning, got %s, stderr %q", stdout, stderr)
+				}
+			} else if data["pending"] != float64(3) || !strings.Contains(stderr, `warning: --select "no_such_field" matched no fields`) {
+				t.Fatalf("wanted full report and warning, got %s, stderr %q", stdout, stderr)
+			}
+		})
+	}
+}
+
 func TestSelectWithoutMatchKeepsCompletedLocalWrites(t *testing.T) {
 	t.Run("import", func(t *testing.T) {
 		isolateAPIConfig(t)

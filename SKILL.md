@@ -98,8 +98,10 @@ These capabilities aren't available in any other tool for this API.
   _Use to confirm a charge or payout changed state (created, paid, returned) from the terminal, or to test a local webhook handler, without deploying a public receiver._
 
   ```bash
-  straddle events tail --from-now --forward-to http://localhost:3000/webhooks
+  straddle events tail --from-now --forward-to http://localhost:3000/webhooks --write-env .env
   ```
+
+  `--forward-to` accepts only a loopback URL and signs each delivery with `webhook-*` headers. The secret comes from `STRADDLE_WEBHOOK_SECRET`, or stdin with `--secret-stdin`. `--write-env .env` saves it for the handler and generates one when none is set; it refuses to replace a saved secret without `--force`, so later runs export the saved value instead. Add `--metadata-only` to replace each NDJSON `payload`, which can contain paykeys and personal data, with event and resource metadata.
 
 ### Full API coverage
 - **`api`** - Browse hidden API interfaces or call a raw API path with the same auth, account scoping, dry-run, verify, output, and redaction behavior as the friendly commands.
@@ -237,7 +239,7 @@ List the synced charges and payouts that rolled into one funding event so you ca
 straddle pipeline --cancelable --json --select id,type,status,amount
 ```
 
-Narrow the pipeline to only payments still in a modifiable state and project just the fields you need.
+Narrow the pipeline to only payments still in a modifiable state and project just the fields you need. The result is an object: `payments` holds the selected fields of each payment, beside `cancelable_count`, `cancelable_total`, and `provenance`. When `provenance.complete` is `false`, the local sync is partial and the list can miss payments. Use `--csv` in place of `--json` to print the payment rows alone.
 
 ### Rank repeat ACH returners
 

@@ -64,10 +64,7 @@ func newReportsPromotedCmd(flags *rootFlags) *cobra.Command {
 			// opt out of the auto-JSON path so piped consumers that asked for a
 			// non-JSON format reach the standard pipeline below.
 			if flags.asJSON || (!isTerminal(cmd.OutOrStdout()) && !flags.csv && !flags.quiet && !flags.plain) {
-				filtered, err := projectOutput(data, flags)
-				if err != nil {
-					return err
-				}
+				filtered := projectWriteOutput(data, flags)
 				wrapped, wrapErr := wrapWithProvenance(filtered, prov)
 				if wrapErr != nil {
 					return wrapErr
@@ -94,7 +91,7 @@ func newReportsPromotedCmd(flags *rootFlags) *cobra.Command {
 			if wantsHumanTable(cmd.OutOrStdout(), flags) {
 				displayData = humanData
 			}
-			return printOutputWithFlags(cmd.OutOrStdout(), displayData, flags)
+			return renderOutputWithFlags(cmd.OutOrStdout(), projectWriteOutput(displayData, flags), flags)
 		},
 	}
 

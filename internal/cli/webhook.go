@@ -34,6 +34,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/straddle-build/straddle-cli/internal/client"
+	"github.com/straddle-build/straddle-cli/internal/cliutil"
 	"github.com/straddle-build/straddle-cli/internal/config"
 )
 
@@ -444,10 +445,25 @@ func parseWebhookSecret(raw string) ([]byte, error) {
 	return key, nil
 }
 
-func resolveWebhookSecret(fromStdin bool, stdin io.Reader) ([]byte, error) {
+type webhookSecretOptions struct {
+	fromStdin bool
+	writeEnv  string
+	force     bool
+}
+
+func (o *webhookSecretOptions) addFlags(cmd *cobra.Command) {
+	cmd.Flags().BoolVar(&o.fromStdin, "secret-stdin", false, "Read the whsec_ signing secret from stdin instead of "+webhookSecretEnv)
+	cmd.Flags().StringVar(&o.writeEnv, "write-env", "", "Save "+webhookSecretEnv+" to this env file (generate a secret if none is configured)")
+	cmd.Flags().BoolVar(&o.force, "force", false, "Replace an existing signing secret in --write-env")
+}
+
+func (o webhookSecretOptions) resolve(stdin io.Reader, dryRun bool) ([]byte, error) {
+	if o.force && o.writeEnv == "" {
+		return nil, usageErr(errors.New("--force requires --write-env"))
+	}
 	const hint = "\nhint: copy the signing secret shown with your webhook endpoint in the Straddle dashboard, then export " + webhookSecretEnv + "=<secret> or pipe it to --secret-stdin"
 	raw, source := os.Getenv(webhookSecretEnv), webhookSecretEnv
-	if fromStdin {
+	if o.fromStdin {
 		data, err := io.ReadAll(io.LimitReader(stdin, maxWebhookSecretBytes+1))
 		if err != nil {
 			return nil, configErr(fmt.Errorf("reading the signing secret from stdin: %w", err))
@@ -457,13 +473,28 @@ func resolveWebhookSecret(fromStdin bool, stdin io.Reader) ([]byte, error) {
 		}
 		raw, source = string(data), "stdin"
 	} else if strings.TrimSpace(raw) == "" {
-		return nil, configErr(errors.New("no webhook signing secret configured" + hint))
+		if o.writeEnv == "" {
+			return nil, configErr(errors.New("no webhook signing secret configured" + hint + ", or generate one with --write-env <path>"))
+		}
+		raw = cliutil.GenerateWebhookSecret()
 	}
 	key, err := parseWebhookSecret(raw)
 	if err != nil {
 		return nil, configErr(fmt.Errorf("the signing secret from %s %w%s", source, err, hint))
 	}
+	if o.writeEnv != "" && !dryRun {
+		if err := cliutil.WriteEnvSecret(o.writeEnv, webhookSecretEnv, strings.TrimSpace(raw), o.force); err != nil {
+			return nil, configErr(fmt.Errorf("--write-env: %w", err))
+		}
+	}
 	return key, nil
+}
+
+func (f webhookFormat) sign(header http.Header, key []byte, id string, body []byte, tamper bool) {
+	timestamp := time.Now().Unix()
+	header.Set(f.idHeader, id)
+	header.Set(f.timestampHeader, strconv.FormatInt(timestamp, 10))
+	header.Set(f.signatureHeader, signWebhook(key, id, timestamp, body, tamper))
 }
 
 // signWebhook returns the signature header value for one attempt. tamper
@@ -504,12 +535,9 @@ func (s *webhookSender) send(ctx context.Context, d webhookDelivery) webhookOutc
 		outcome.Error = err.Error()
 		return outcome
 	}
-	timestamp := time.Now().Unix()
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", client.UserAgent(Version(), "webhook"))
-	req.Header.Set(s.format.idHeader, d.WebhookID)
-	req.Header.Set(s.format.timestampHeader, strconv.FormatInt(timestamp, 10))
-	req.Header.Set(s.format.signatureHeader, signWebhook(s.key, d.WebhookID, timestamp, d.body, d.Check == checkInvalidSignature))
+	s.format.sign(req.Header, s.key, d.WebhookID, d.body, d.Check == checkInvalidSignature)
 	start := time.Now()
 	resp, err := s.http.Do(req)
 	if err != nil {
@@ -540,7 +568,7 @@ type webhookFireOptions struct {
 	format           string
 	duplicate        bool
 	invalidSignature bool
-	secretStdin      bool
+	secret           webhookSecretOptions
 }
 
 func newWebhookCmd(flags *rootFlags) *cobra.Command {
@@ -579,6 +607,8 @@ new message with a wrong signature; your receiver must reject it with 4xx.
 
 The signing secret (whsec_...) is read from STRADDLE_WEBHOOK_SECRET or, with
 --secret-stdin, from standard input. It and the signatures are never printed.
+--write-env .env saves the secret for your receiver and generates one if
+none is configured. Use --force to replace an existing secret.
 The URL must be https, or http on localhost, 127.0.0.1 or ::1.
 
 Exits non-zero when any check fails.`,
@@ -609,11 +639,11 @@ Exits non-zero when any check fails.`,
 			if err != nil {
 				return usageErr(err)
 			}
-			key, err := resolveWebhookSecret(opts.secretStdin, cmd.InOrStdin())
+			plan, err := planWebhookDeliveries(format, scenarios, opts.duplicate, opts.invalidSignature)
 			if err != nil {
 				return err
 			}
-			plan, err := planWebhookDeliveries(format, scenarios, opts.duplicate, opts.invalidSignature)
+			key, err := opts.secret.resolve(cmd.InOrStdin(), flags.dryRun)
 			if err != nil {
 				return err
 			}
@@ -662,7 +692,7 @@ Exits non-zero when any check fails.`,
 	cmd.Flags().StringVar(&opts.format, "format", "standard", "Endpoint type: standard (one event per request, webhook-* headers) or fifo (one ordered batch, svix-* headers)")
 	cmd.Flags().BoolVar(&opts.duplicate, "duplicate", false, "Redeliver each message with the same message ID and event_id; the receiver must answer 2xx both times")
 	cmd.Flags().BoolVar(&opts.invalidSignature, "invalid-signature", false, "Also send a new message with a tampered signature; the receiver must reject it with 4xx")
-	cmd.Flags().BoolVar(&opts.secretStdin, "secret-stdin", false, "Read the whsec_ signing secret from stdin instead of "+webhookSecretEnv)
+	opts.secret.addFlags(cmd)
 	return cmd
 }
 

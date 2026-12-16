@@ -150,7 +150,7 @@ These are the command families that make this repo more than a direct API wrappe
 - `auth` — manage saved authentication state.
 - `profile` — save, load, list, show, and delete local CLI profiles.
 - `feedback` — collect or list feedback records.
-- `tail` — stream or inspect recent event output.
+- `tail` — poll a syncable resource endpoint and emit records as NDJSON; use `events tail` for webhook events.
 - `events tail` — read notifications from the dashboard's polling endpoint (not the Straddle API): print in order, commit only what was shown or forwarded, optionally forward to a local URL (`internal/cli/events_tail.go`).
 - `webhook fire` — send signed Straddle webhook events (standard or FIFO format) to a receiver URL and check each answer, optionally including a redelivery and a tampered signature; reads the secret from `STRADDLE_WEBHOOK_SECRET` or stdin and never prints it; refuses plain HTTP except to loopback (`internal/cli/webhook.go`).
 - `workflow` / `workflow archive` / `workflow status` — channel/workflow helpers.
