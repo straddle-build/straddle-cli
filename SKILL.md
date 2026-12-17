@@ -178,6 +178,11 @@ These capabilities aren't available in any other tool for this API.
 - `straddle linked-bank-accounts list` — Returns a list of bank accounts associated with a specific Straddle account. The linked bank accounts are returned...
 - `straddle linked-bank-accounts update` — Updates an existing linked bank account's information. This can be used to update account details during onboarding...
 
+**mcp** — Connect coding agents to Straddle's hosted MCP server (`https://mcp.straddle.com/mcp`) over stdio using saved `config.toml` credentials, with zero listening TCP sockets.
+
+- `straddle mcp stdio` — Forward MCP JSON-RPC over stdio to Sandbox (default; reads saved `[environments.sandbox]`, ignores `STRADDLE_API_KEY`).
+- `straddle mcp stdio --env production` — Forward MCP JSON-RPC over stdio to Production in masked read-only mode (reads saved `[environments.production]` only).
+
 **organizations** — Organizations are a powerful feature in Straddle that allow you to manage multiple accounts under a single umbrella. This hierarchical structure is particularly useful for businesses with complex operations, multiple departments, or legally related entities.
 
 - `straddle organizations create` — Creates a new organization related to your Straddle integration. Organizations can be used to group related accounts...

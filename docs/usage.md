@@ -281,6 +281,32 @@ Use the current command help for request fields. The following input rules apply
 - `charges refund` creates a linked payout for a paid charge. Inspect the request fields with `straddle charges refund --help` before preparing it.
 - `charges upload-authorization-proof` and `payouts upload-authorization-proof` accept `--file` for PDF, PNG, JPEG, DOC, or DOCX documents up to 10 MiB. File validation runs locally; `--dry-run` describes the file without printing its contents.
 
+## Use the hosted MCP over stdio
+
+`straddle mcp stdio` forwards newline-delimited MCP JSON-RPC messages over standard input and output to `https://mcp.straddle.com/mcp` using the credential saved in `config.toml`. It opens no listening TCP sockets, ignores `STRADDLE_API_KEY`, refuses HTTP redirects so credentials never leave the pinned origin, and exits cleanly when stdin closes.
+
+```sh
+straddle mcp stdio                   # Sandbox (reads [environments.sandbox])
+straddle mcp stdio --env production  # Production masked read-only (reads [environments.production])
+```
+
+Sandbox is the default environment. Pass `--env production` (or set `STRADDLE_ENVIRONMENT=production`) to target Production in masked read-only mode. When the selected slot is missing or holds a key for the other environment, the command prints one redacted error line to stderr and exits with code `4` before reading stdin.
+
+Configure an MCP client (such as Claude Code, Codex, Cursor, OpenCode, or OMP) to launch the forwarder directly without embedding a secret in the client config:
+
+```json
+{
+  "mcpServers": {
+    "straddle": {
+      "command": "straddle",
+      "args": ["mcp", "stdio"]
+    }
+  }
+}
+```
+
+For Production read-only access, pass `"args": ["mcp", "stdio", "--env", "production"]` after saving a Production key with `straddle auth set-token --env production --stdin`.
+
 ## Troubleshoot a command
 
 Use the following checks for common failures.

@@ -604,6 +604,10 @@ command straddle linked-bank-accounts update
   --metadata type=string default="" usage="Up to 20 additional user-defined key-value pairs. Useful for storing additional information about the linked bank. JSON object. Example: --metadata '{\"key\":\"value\"}'"
   --request-id type=string default="" usage="Optional client-generated identifier for tracing one request."
   --stdin type=bool default="false" usage="Read request body as JSON from stdin"
+command straddle mcp
+  --help type=bool default="false" usage="help for mcp"
+command straddle mcp stdio
+  --help type=bool default="false" usage="help for stdio"
 command straddle organizations
   --help type=bool default="false" usage="help for organizations"
 command straddle organizations create

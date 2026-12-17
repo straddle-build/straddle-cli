@@ -330,9 +330,6 @@ func (f *mcpForwarder) forwardLine(ctx context.Context, line []byte) {
 	_ = json.Unmarshal(line, &env)
 	reqID := normalizeRawID(env.ID)
 	isInitialize := env.Method == "initialize"
-	if isInitialize {
-		f.recordInitializeRequestVersion(env.Params)
-	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.endpoint, bytes.NewReader(line))
 	if err != nil {
@@ -371,6 +368,9 @@ func (f *mcpForwarder) forwardLine(ctx context.Context, line []byte) {
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		f.handleSuccessResponse(resp, reqID, isInitialize)
+		if isInitialize {
+			f.recordInitializeRequestVersion(env.Params)
+		}
 		return
 	}
 

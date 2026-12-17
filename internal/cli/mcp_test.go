@@ -346,11 +346,43 @@ func TestMCPStdio_SandboxAndProductionHeadersAndProtocol(t *testing.T) {
 		if seen[0].body != initLine {
 			t.Fatalf("initialize body not forwarded verbatim: got %q, want %q", seen[0].body, initLine)
 		}
+		if seen[0].protocolVersion != "" {
+			t.Fatalf("initialize request itself should not send Mcp-Protocol-Version, got %q", seen[0].protocolVersion)
+		}
 		if seen[2].protocolVersion != "2025-06-18" {
 			t.Fatalf("tools/list Mcp-Protocol-Version = %q, want 2025-06-18", seen[2].protocolVersion)
 		}
 		if seen[2].sessionID != "sess-test-123" {
 			t.Fatalf("tools/list Mcp-Session-Id = %q, want sess-test-123", seen[2].sessionID)
+		}
+	})
+
+	t.Run("STRADDLE_ENVIRONMENT=production selects production slot without --env flag", func(t *testing.T) {
+		t.Setenv("STRADDLE_API_KEY", "")
+		t.Setenv("STRADDLE_ENVIRONMENT", "production")
+		cfgPath := writeMCPConfig(t, fmt.Sprintf("[environments.production]\napi_key = %q\n", prodKey))
+
+		var gotEnvHeader, gotAuth string
+		withMCPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			gotEnvHeader = r.Header.Get("X-Straddle-Environment")
+			gotAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":"p-env","result":{"ok":true}}`)
+		})
+
+		stdout, stderr, err := runMCPStdioCommand(
+			t,
+			[]string{"mcp", "stdio", "--config", cfgPath},
+			strings.NewReader(`{"jsonrpc":"2.0","id":"p-env","method":"tools/list"}`+"\n"),
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v (stderr=%q)", err, stderr)
+		}
+		if gotEnvHeader != "production" || gotAuth != "Bearer "+prodKey {
+			t.Fatalf("unexpected production env forwarding: envHeader=%q authMatch=%v", gotEnvHeader, gotAuth == "Bearer "+prodKey)
+		}
+		if stdout != `{"jsonrpc":"2.0","id":"p-env","result":{"ok":true}}`+"\n" {
+			t.Fatalf("stdout = %q", stdout)
 		}
 	})
 
@@ -629,9 +661,26 @@ func TestMCPStdio_OversizedLineRejectedLocally(t *testing.T) {
 	var upstreamHits atomic.Int32
 	withMCPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var req struct {
+			ID int `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &req)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"ok":true}}`)
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"ok":true}}`, req.ID)
 	})
+
+	exactPrefix := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"blob":"`
+	exactSuffix := `"}}`
+	exact64KiB := exactPrefix + strings.Repeat("a", mcpMaxLineBytes-len(exactPrefix)-len(exactSuffix)) + exactSuffix
+	if len(exact64KiB) != mcpMaxLineBytes {
+		t.Fatalf("exact64KiB len = %d, want %d", len(exact64KiB), mcpMaxLineBytes)
+	}
+	overByOnePrefix := `{"jsonrpc":"2.0","id":98,"method":"tools/call","params":{"blob":"`
+	overByOne := overByOnePrefix + strings.Repeat("b", mcpMaxLineBytes-len(overByOnePrefix)-len(exactSuffix)+1) + exactSuffix
+	if len(overByOne) != mcpMaxLineBytes+1 {
+		t.Fatalf("overByOne len = %d, want %d", len(overByOne), mcpMaxLineBytes+1)
+	}
 
 	bigPayload := strings.Repeat("x", mcpMaxLineBytes+512)
 	oversizedWithID := fmt.Sprintf(`{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"blob":%q}}`, bigPayload)
@@ -641,41 +690,50 @@ func TestMCPStdio_OversizedLineRejectedLocally(t *testing.T) {
 	stdout, stderr, err := runMCPStdioCommand(
 		t,
 		[]string{"mcp", "stdio", "--config", cfgPath},
-		strings.NewReader(oversizedWithID+"\n"+oversizedNoID+"\n"+validLine+"\n"),
+		strings.NewReader(exact64KiB+"\n"+overByOne+"\n"+oversizedWithID+"\n"+oversizedNoID+"\n"+validLine+"\n"),
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v (stderr=%q)", err, stderr)
 	}
-	if upstreamHits.Load() != 1 {
-		t.Fatalf("upstream received %d requests, want 1 (oversized lines must not be forwarded)", upstreamHits.Load())
+	if upstreamHits.Load() != 2 {
+		t.Fatalf("upstream received %d requests, want 2 (exact 64 KiB + ping; oversized lines must not be forwarded)", upstreamHits.Load())
 	}
 	if !strings.Contains(stderr, "exceeds maximum size") {
 		t.Fatalf("expected stderr notice for oversized notification, got %q", stderr)
 	}
 
 	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("got %d stdout lines (%q), want 2", len(lines), stdout)
+	if len(lines) != 4 {
+		t.Fatalf("got %d stdout lines (%q), want 4", len(lines), stdout)
 	}
-	var gotOversized, gotValid bool
+	var gotExact, gotOverByOne, gotOversized, gotValid bool
 	for _, line := range lines {
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(line), &obj); err != nil {
 			t.Fatalf("invalid JSON line %q: %v", line, err)
 		}
-		if obj["id"] == float64(99) {
+		switch obj["id"] {
+		case float64(1):
+			gotExact = true
+		case float64(98):
+			errObj, _ := obj["error"].(map[string]any)
+			if errObj["code"] != float64(-32600) {
+				t.Fatalf("overByOne error code = %v, want -32600", errObj["code"])
+			}
+			gotOverByOne = true
+		case float64(99):
 			errObj, _ := obj["error"].(map[string]any)
 			if errObj["code"] != float64(-32600) {
 				t.Fatalf("oversized error code = %v, want -32600", errObj["code"])
 			}
 			gotOversized = true
-		}
-		if obj["id"] == float64(2) {
+		case float64(2):
 			gotValid = true
 		}
 	}
-	if !gotOversized || !gotValid {
-		t.Fatalf("missing expected responses: gotOversized=%v gotValid=%v stdout=%q", gotOversized, gotValid, stdout)
+	if !gotExact || !gotOverByOne || !gotOversized || !gotValid {
+		t.Fatalf("missing expected responses: exact=%v overByOne=%v oversized=%v valid=%v stdout=%q",
+			gotExact, gotOverByOne, gotOversized, gotValid, stdout)
 	}
 }
 
