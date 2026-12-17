@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // writeFileLoose creates path with the given (loose) mode, simulating an
@@ -57,10 +56,10 @@ func TestSave_TightensPreExistingLooseFile(t *testing.T) {
 		op   func(*Config) error
 	}{
 		{
-			name: "SaveTokens on 0644 file",
+			name: "SaveEnvironmentKey on 0644 file",
 			mode: 0o644,
 			op: func(c *Config) error {
-				return c.SaveTokens("client_id", "secret", "sk_live_test_token", "rt", time.Unix(1e9, 0))
+				return c.SaveEnvironmentKey(EnvSandbox, "sk_live_test_token")
 			},
 		},
 		{
@@ -73,17 +72,17 @@ func TestSave_TightensPreExistingLooseFile(t *testing.T) {
 			},
 		},
 		{
-			name: "SaveTokens on 0666 file",
+			name: "SaveEnvironmentKey on 0666 file",
 			mode: 0o666,
 			op: func(c *Config) error {
-				return c.SaveTokens("", "", "sk_live_test_token", "", time.Time{})
+				return c.SaveEnvironmentKey(EnvSandbox, "sk_live_test_token")
 			},
 		},
 		{
-			name: "SaveTokens on 0640 file (group-readable)",
+			name: "SaveEnvironmentKey on 0640 file (group-readable)",
 			mode: 0o640,
 			op: func(c *Config) error {
-				return c.SaveTokens("", "", "sk_live_test_token", "", time.Time{})
+				return c.SaveEnvironmentKey(EnvSandbox, "sk_live_test_token")
 			},
 		},
 	}
@@ -109,8 +108,8 @@ func TestSave_FreshCreateIs0600(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nested", "config.toml")
 	cfg := &Config{Path: path}
-	if err := cfg.SaveTokens("", "", "sk_live_test_token", "", time.Time{}); err != nil {
-		t.Fatalf("SaveTokens: %v", err)
+	if err := cfg.SaveEnvironmentKey(EnvSandbox, "sk_live_test_token"); err != nil {
+		t.Fatalf("SaveEnvironmentKey: %v", err)
 	}
 	assertMode0600(t, path, "fresh create")
 }
@@ -125,8 +124,8 @@ func TestSave_Already0600Stays0600(t *testing.T) {
 	path := filepath.Join(dir, "config.toml")
 	writeFileLoose(t, path, "", 0o600)
 	cfg := &Config{Path: path}
-	if err := cfg.SaveTokens("", "", "sk_live_test_token", "", time.Time{}); err != nil {
-		t.Fatalf("SaveTokens: %v", err)
+	if err := cfg.SaveEnvironmentKey(EnvSandbox, "sk_live_test_token"); err != nil {
+		t.Fatalf("SaveEnvironmentKey: %v", err)
 	}
 	assertMode0600(t, path, "re-save")
 }
@@ -143,8 +142,8 @@ func TestSave_DoesNotExposeRotatedTokenToExistingReader(t *testing.T) {
 	defer reader.Close()
 
 	cfg := &Config{Path: path}
-	if err := cfg.SaveTokens("", "", "new-secret", "", time.Time{}); err != nil {
-		t.Fatalf("SaveTokens: %v", err)
+	if err := cfg.SaveEnvironmentKey(EnvSandbox, "new-secret"); err != nil {
+		t.Fatalf("SaveEnvironmentKey: %v", err)
 	}
 	if _, err := reader.Seek(0, 0); err != nil {
 		t.Fatalf("rewind existing reader: %v", err)
@@ -180,8 +179,8 @@ func TestSave_PreservesExistingConfigSymlink(t *testing.T) {
 	}
 
 	cfg := &Config{Path: path}
-	if err := cfg.SaveTokens("", "", "new-secret", "", time.Time{}); err != nil {
-		t.Fatalf("SaveTokens through symlink: %v", err)
+	if err := cfg.SaveEnvironmentKey(EnvSandbox, "new-secret"); err != nil {
+		t.Fatalf("SaveEnvironmentKey through symlink: %v", err)
 	}
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -211,20 +210,17 @@ func TestSave_PersistsTokenContent(t *testing.T) {
 	writeFileLoose(t, path, "", 0o644)
 
 	cfg := &Config{Path: path}
-	if err := cfg.SaveTokens("cid", "sec", "sk_live_test_token", "rt", time.Time{}); err != nil {
-		t.Fatalf("SaveTokens: %v", err)
+	if err := cfg.SaveEnvironmentKey(EnvSandbox, "sk_live_test_token"); err != nil {
+		t.Fatalf("SaveEnvironmentKey: %v", err)
 	}
-	assertMode0600(t, path, "after SaveTokens")
+	assertMode0600(t, path, "after SaveEnvironmentKey")
 
 	loaded, err := Load(path)
 	if err != nil {
-		t.Fatalf("Load after SaveTokens: %v", err)
+		t.Fatalf("Load after SaveEnvironmentKey: %v", err)
 	}
-	if loaded.AccessToken != "sk_live_test_token" {
-		t.Fatalf("AccessToken = %q, want sk_live_test_token", loaded.AccessToken)
-	}
-	if loaded.ClientID != "cid" {
-		t.Fatalf("ClientID = %q, want cid", loaded.ClientID)
+	if loaded.Environments[EnvSandbox].APIKey != "sk_live_test_token" {
+		t.Fatalf("Environments[sandbox].APIKey = %q, want sk_live_test_token", loaded.Environments[EnvSandbox].APIKey)
 	}
 
 	// ClearTokens must wipe the credential AND keep the file 0600.
@@ -236,11 +232,8 @@ func TestSave_PersistsTokenContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load after ClearTokens: %v", err)
 	}
-	if reloaded.AccessToken != "" {
-		t.Fatalf("AccessToken after ClearTokens = %q, want empty", reloaded.AccessToken)
-	}
-	if reloaded.ClientID != "" {
-		t.Fatalf("ClientID after ClearTokens = %q, want empty", reloaded.ClientID)
+	if len(reloaded.Environments) != 0 {
+		t.Fatalf("Environments after ClearTokens = %v, want empty", reloaded.Environments)
 	}
 }
 
@@ -255,16 +248,16 @@ func TestSave_TightensOnRepeatedLooseResets(t *testing.T) {
 	cfg := &Config{Path: path}
 
 	// First save creates the file 0600.
-	if err := cfg.SaveTokens("", "", "sk_live_one", "", time.Time{}); err != nil {
-		t.Fatalf("SaveTokens #1: %v", err)
+	if err := cfg.SaveEnvironmentKey(EnvSandbox, "sk_live_one"); err != nil {
+		t.Fatalf("SaveEnvironmentKey #1: %v", err)
 	}
 	assertMode0600(t, path, "after first save")
 
-	// Out-of-band re-loosen (e.g. another templating pass), then SaveTokens
+	// Out-of-band re-loosen (e.g. another templating pass), then SaveEnvironmentKey
 	// again must re-tighten.
 	writeFileLoose(t, path, "", 0o644)
-	if err := cfg.SaveTokens("", "", "sk_live_two", "", time.Time{}); err != nil {
-		t.Fatalf("SaveTokens #2: %v", err)
+	if err := cfg.SaveEnvironmentKey(EnvSandbox, "sk_live_two"); err != nil {
+		t.Fatalf("SaveEnvironmentKey #2: %v", err)
 	}
 	assertMode0600(t, path, "after second save on re-loosened file")
 

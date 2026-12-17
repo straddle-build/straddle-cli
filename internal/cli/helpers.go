@@ -23,6 +23,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/straddle-build/straddle-cli/internal/client"
 	"github.com/straddle-build/straddle-cli/internal/cliutil"
+	"github.com/straddle-build/straddle-cli/internal/config"
 )
 
 var As = errors.As
@@ -517,6 +518,9 @@ func classifyAPIError(err error, flags *rootFlags) error {
 	var confirmation *productionConfirmationError
 	if errors.As(err, &confirmation) {
 		return usageErr(err)
+	}
+	if errors.Is(err, config.ErrEnvironmentMismatch) {
+		return authErr(err)
 	}
 	msg := err.Error()
 	switch {

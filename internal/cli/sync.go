@@ -124,6 +124,9 @@ Resource scoping:
 			if err != nil {
 				return usageErr(err)
 			}
+			if _, ok := pathContext["environment"]; ok {
+				return usageErr(fmt.Errorf("use --env instead of --path-context to select the environment"))
+			}
 
 			c, err := flags.newClient()
 			if err != nil {

@@ -31,7 +31,7 @@ Run without --type to print the current setting. Platforms then pick an acting
 account with 'use-account <acct_id>'.`,
 		Example: "  straddle setup --type saas",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx, err := straddleacct.LoadContext()
+			ctx, err := straddleacct.LoadContextForConfig(flags.configPath)
 			if err != nil {
 				return err
 			}
@@ -43,7 +43,7 @@ account with 'use-account <acct_id>'.`,
 					typ, straddleacct.TypeAccount, straddleacct.TypeSaaS, straddleacct.TypeMarketplace))
 			}
 			ctx.IntegrationType = typ
-			if err := straddleacct.SaveContext(ctx); err != nil {
+			if err := straddleacct.SaveContextForConfig(flags.configPath, ctx); err != nil {
 				return err
 			}
 			if !flags.asJSON && typ != straddleacct.TypeAccount && ctx.CurrentAccount == "" {
@@ -69,7 +69,7 @@ Run without an id to show the current account. Use --clear to unset it.`,
 		Example: "  straddle use-account acct_01h...",
 		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx, err := straddleacct.LoadContext()
+			ctx, err := straddleacct.LoadContextForConfig(flags.configPath)
 			if err != nil {
 				return err
 			}
@@ -81,7 +81,7 @@ Run without an id to show the current account. Use --clear to unset it.`,
 			default:
 				return printPlatformContext(cmd, flags, ctx, false)
 			}
-			if err := straddleacct.SaveContext(ctx); err != nil {
+			if err := straddleacct.SaveContextForConfig(flags.configPath, ctx); err != nil {
 				return err
 			}
 			return printPlatformContext(cmd, flags, ctx, true)

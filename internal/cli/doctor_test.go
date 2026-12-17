@@ -779,6 +779,35 @@ func decodeDoctorReport(t *testing.T, stdout string) map[string]any {
 	return report
 }
 
+func TestDoctorReportsLocalEnvironmentMismatch(t *testing.T) {
+	doctorSetup(t, "")
+	api := &fakeStraddleAPI{}
+	origin := api.start(t).URL
+	t.Setenv("STRADDLE_BASE_URL", origin)
+	key := makeCLITestJWT(t, "sandbox")
+	t.Setenv("STRADDLE_API_KEY", key)
+	stdout, stderr, err := runDoctor(t, []string{"doctor", "--verify-auth", "--agent", "--env", "production"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stdout, key) || strings.Contains(stderr, key) {
+		t.Fatal("doctor printed a credential")
+	}
+	report := decodeDoctorReport(t, stdout)
+	v, _ := report["auth_verification"].(map[string]any)
+	if v["status"] != "wrong_environment" || v["origin"] != origin || v["key_origin"] != "https://sandbox.straddle.com" {
+		t.Errorf("unexpected verification: %v", v)
+	}
+	conflict, _ := report["environment_conflict"].(map[string]any)
+	detail, _ := conflict["detail"].(string)
+	if !strings.Contains(detail, "--env production") || strings.Contains(detail, "STRADDLE_ENVIRONMENT") {
+		t.Errorf("conflict does not identify the active flag: %q", detail)
+	}
+	if requests := api.takeRequests(); len(requests) != 0 {
+		t.Errorf("mismatched key reached the network: %v", requests)
+	}
+}
+
 // TestDoctorWithoutVerifyAuthOnlyProbesReachability keeps the default
 // doctor run to its unauthenticated GET / probe: authenticated capability
 // reads happen only when --verify-auth asks for them.

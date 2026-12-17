@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/straddle-build/straddle-cli/internal/config"
 )
@@ -60,7 +59,6 @@ func TestLoad_EnvOverridesFileEnvironment(t *testing.T) {
 	}{
 		{name: "env production over file sandbox", env: "production", file: "[template_vars]\nenvironment = 'sandbox'\n", want: "production"},
 		{name: "env sandbox over file production", env: "sandbox", file: "[template_vars]\nenvironment = 'production'\n", want: "sandbox"},
-		{name: "env with scheme is normalized", env: "https://production.straddle.com/", file: "", want: "production.straddle.com"},
 		{name: "env whitespace trimmed", env: "  production  ", file: "", want: "production"},
 	}
 	for _, tc := range cases {
@@ -173,12 +171,12 @@ func TestSaveTokens_PreservesFileEnvironment(t *testing.T) {
 		name string
 		op   func(*config.Config) error
 	}{
-		{name: "SaveTokens", op: func(c *config.Config) error {
-			return c.SaveTokens("cid", "sec", "fixture-token", "rt", time.Unix(1e9, 0))
+		{name: "SaveEnvironmentKey", op: func(c *config.Config) error {
+			return c.SaveEnvironmentKey(config.EnvSandbox, "fixture-token")
 		}},
 		{name: "ClearTokens", op: func(c *config.Config) error {
 			c.AccessToken = "fixture-pre"
-			if err := c.SaveTokens("cid", "sec", "fixture-token", "rt", time.Unix(1e9, 0)); err != nil {
+			if err := c.SaveEnvironmentKey(config.EnvSandbox, "fixture-token"); err != nil {
 				return err
 			}
 			return c.ClearTokens()
@@ -236,18 +234,21 @@ func TestEnvSetThenUnsetInSameProcess(t *testing.T) {
 	if got := cfg.EffectiveTemplateVars()["environment"]; got != "sandbox" {
 		t.Fatalf("env-set load: EffectiveTemplateVars()[environment] = %q, want sandbox", got)
 	}
-	if err := cfg.SaveTokens("", "", "fixture-token", "", time.Time{}); err != nil {
+	if err := cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-token"); err != nil {
 		t.Fatal(err)
 	}
 
-	// env unset: a fresh Load must still see production from disk.
+	// env unset: sandbox is always the default even if template_vars.environment = 'production'.
 	t.Setenv("STRADDLE_ENVIRONMENT", "")
 	reloaded, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := reloaded.EffectiveTemplateVars()["environment"]; got != "production" {
-		t.Fatalf("env-unset load: EffectiveTemplateVars()[environment] = %q, want production (saved value preserved)", got)
+	if got := reloaded.EffectiveTemplateVars()["environment"]; got != "sandbox" {
+		t.Fatalf("env-unset load: EffectiveTemplateVars()[environment] = %q, want sandbox (saved template_vars.environment must not select production)", got)
+	}
+	if got := reloaded.TemplateVars["environment"]; got != "production" {
+		t.Fatalf("env-unset load: TemplateVars[environment] = %q, want production (file value preserved untouched)", got)
 	}
 }
 
@@ -259,8 +260,8 @@ func TestSaveTokens_DoesNotPersistEnvDerivedEnvironment(t *testing.T) {
 	t.Setenv("STRADDLE_API_KEY", "")
 	t.Setenv("STRADDLE_BASE_URL", "")
 
-	t.Run("preserves saved production on SaveTokens and ClearTokens", func(t *testing.T) {
-		for _, op := range []string{"SaveTokens", "ClearTokens"} {
+	t.Run("preserves saved production on SaveEnvironmentKey and ClearTokens", func(t *testing.T) {
+		for _, op := range []string{"SaveEnvironmentKey", "ClearTokens"} {
 			t.Run(op, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "config.toml")
 				if err := os.WriteFile(path, []byte("[template_vars]\nenvironment = 'production'\n"), 0o600); err != nil {
@@ -274,8 +275,8 @@ func TestSaveTokens_DoesNotPersistEnvDerivedEnvironment(t *testing.T) {
 				if got := cfg.EffectiveTemplateVars()["environment"]; got != "sandbox" {
 					t.Fatalf("EffectiveTemplateVars()[environment] = %q, want sandbox", got)
 				}
-				if op == "SaveTokens" {
-					err = cfg.SaveTokens("", "", "fixture-token", "", time.Time{})
+				if op == "SaveEnvironmentKey" {
+					err = cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-token")
 				} else {
 					err = cfg.ClearTokens()
 				}
@@ -303,7 +304,7 @@ func TestSaveTokens_DoesNotPersistEnvDerivedEnvironment(t *testing.T) {
 		if got := cfg.EffectiveTemplateVars()["environment"]; got != "production" {
 			t.Fatalf("EffectiveTemplateVars()[environment] = %q, want production", got)
 		}
-		if err := cfg.SaveTokens("", "", "fixture-token", "", time.Time{}); err != nil {
+		if err := cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-token"); err != nil {
 			t.Fatal(err)
 		}
 		data, err := os.ReadFile(path)
@@ -342,7 +343,7 @@ func TestLoad_PreservesOtherTemplateVars(t *testing.T) {
 	if got := cfg.TemplateVars["version"]; got != "2025-01" {
 		t.Fatalf("version = %q, want 2025-01", got)
 	}
-	if err := cfg.SaveTokens("", "", "fixture-token", "", time.Time{}); err != nil {
+	if err := cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-token"); err != nil {
 		t.Fatal(err)
 	}
 	reloaded, err := config.Load(path)

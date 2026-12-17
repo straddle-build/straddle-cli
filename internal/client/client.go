@@ -942,6 +942,9 @@ func (c *Client) authHeader() (string, error) {
 	if c.Config == nil {
 		return "", nil
 	}
+	if err := c.Config.ValidateActiveAuth(); err != nil {
+		return "", NonRetryable(err)
+	}
 	header, _ := c.Config.ResolveAuth()
 	return header, nil
 }

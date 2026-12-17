@@ -136,3 +136,65 @@ func TestWriteEnvSecretConcurrentWriters(t *testing.T) {
 		t.Fatal("winning secret was not preserved")
 	}
 }
+
+func TestWriteEnvSecretsIdempotentAndAtomicPreCheck(t *testing.T) {
+	t.Run("identical existing values are idempotent no-op", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), ".env.local")
+		initial := "STRADDLE_ENVIRONMENT=sandbox\nSTRADDLE_API_KEY=fixture_key\n"
+		if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := WriteEnvSecrets(path, []EnvPair{
+			{Key: "STRADDLE_ENVIRONMENT", Value: "sandbox"},
+			{Key: "STRADDLE_API_KEY", Value: "fixture_key"},
+		}, false, false, []string{"STRADDLE_API_KEY"})
+		if err != nil {
+			t.Fatalf("WriteEnvSecrets: %v", err)
+		}
+		if res.Written || !res.AlreadySet {
+			t.Fatalf("result = %+v, want {Written:false AlreadySet:true}", res)
+		}
+		got, _ := os.ReadFile(path)
+		if string(got) != initial {
+			t.Fatalf("file changed on idempotent no-op: %q", got)
+		}
+	})
+
+	t.Run("second key conflict leaves file byte-identical (zero partial writes)", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), ".env.local")
+		initial := "STRADDLE_API_KEY=existing_other_key\n"
+		if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := WriteEnvSecrets(path, []EnvPair{
+			{Key: "STRADDLE_ENVIRONMENT", Value: "sandbox"},
+			{Key: "STRADDLE_API_KEY", Value: "new_key"},
+		}, false, false, []string{"STRADDLE_API_KEY"})
+		if !errors.Is(err, ErrEnvKeyExists) {
+			t.Fatalf("err = %v, want ErrEnvKeyExists", err)
+		}
+		got, _ := os.ReadFile(path)
+		if string(got) != initial {
+			t.Fatalf("partial write occurred.\nwant: %q\ngot:  %q", initial, got)
+		}
+	})
+
+	t.Run("rejects browser-bundled prefixes on key and in existing file", func(t *testing.T) {
+		for _, prefix := range []string{"NEXT_PUBLIC_", "VITE_", "PUBLIC_", "REACT_APP_"} {
+			path := filepath.Join(t.TempDir(), ".env.local")
+			if _, err := WriteEnvSecrets(path, []EnvPair{{Key: prefix + "STRADDLE_API_KEY", Value: "k"}}, false, false, nil); err == nil {
+				t.Fatalf("accepted browser-bundled key %sSTRADDLE_API_KEY", prefix)
+			}
+			existing := prefix + "STRADDLE_API_KEY=old_client_key\n"
+			if err := os.WriteFile(path, []byte(existing), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := WriteEnvSecrets(path, []EnvPair{
+				{Key: "STRADDLE_ENVIRONMENT", Value: "sandbox"},
+				{Key: "STRADDLE_API_KEY", Value: "server_key"},
+			}, true, false, []string{"STRADDLE_API_KEY"}); err == nil {
+				t.Fatalf("failed to reject existing %sSTRADDLE_API_KEY in file", prefix)
+			}
+		}
+	})
+}

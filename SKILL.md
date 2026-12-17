@@ -304,7 +304,9 @@ Use `--all` on paginated list commands. See the authoritative [pagination behavi
 
 ## Auth Setup
 
-Straddle uses a Bearer JWT API key. Set `STRADDLE_API_KEY` or save one via stdin with `straddle auth set-token --stdin`; set `STRADDLE_ENVIRONMENT=sandbox|production` when you need a non-default environment. Sandbox keys only work against `sandbox.straddle.com` and production keys only work against `production.straddle.com`. The default environment is sandbox so you never hit live money movement by accident. Platform (Embed) integrators declare an integration type once and the CLI then scopes calls to the right embedded account automatically. Platform ID, Organization ID, and Account ID are three different identifiers, do not interchange them.
+Straddle uses a Bearer JWT API key. Sandbox is always the default environment (`--env sandbox|production` > `STRADDLE_ENVIRONMENT` > `sandbox`). Interactive humans can run `straddle auth login` (Sandbox only, PKCE browser flow with `--paste` fallback) and `straddle auth write-env --file .env.local` (Sandbox only, requires a gitignored untracked file). In non-interactive / `--agent` / CI runs, `auth login` exits 4 immediately; supply `STRADDLE_API_KEY` or save a slot via `straddle auth set-token [--env sandbox|production] --stdin`. Sandbox and Production keys are stored in separate `[environments.sandbox]` and `[environments.production]` slots and cross-environment JWT claims are rejected locally before saving or sending requests. Platform (Embed) integrators declare an integration type once and the CLI then scopes calls to the right embedded account automatically. Platform ID, Organization ID, and Account ID are three different identifiers, do not interchange them.
+
+After `auth write-env`, use `straddle auth status --env sandbox --json` to check the saved credential. Never open, print, or copy `.env*` or `config.toml` to verify setup.
 
 Run `straddle doctor --verify-auth --agent` to confirm the key authenticates against the selected environment. Plain `doctor` only reports whether a key is present. Read the following fields:
 
