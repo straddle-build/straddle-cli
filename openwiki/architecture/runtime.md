@@ -33,11 +33,12 @@ The root command supports both human-friendly and agent-friendly output modes. N
 Live production writes prompt when stdin is a terminal. Scripts and agents pass `--yes` explicitly; `--no-input` and `--agent` suppress prompting without granting consent. The shared client invokes the CLI consent policy before its write retry loop, and the CLI checks write-preserving redirects too. See [production-write confirmation](../../docs/production-write-confirmation.md).
 
 Agent integration happens through the CLI itself: `--agent` mode,
-`agent-context` for runtime introspection, and the repo-root `SKILL.md`.
-Commands carry `mcp:read-only` / `mcp:hidden` annotations as inert
-metadata that `agent-context` surfaces so agents can detect read-only
-commands. (An embedded MCP server was removed before the first release;
-a standalone MCP server is a separate future project.)
+`agent-context` for runtime introspection, the repo-root `SKILL.md`, and
+the `straddle mcp stdio` forwarder to the hosted MCP server. Commands
+carry `mcp:read-only` / `mcp:hidden` annotations as inert metadata that
+`agent-context` surfaces so agents can detect read-only commands. (An
+embedded MCP server was removed before the first release; `mcp stdio`
+forwards to the hosted server instead.)
 
 The `api` command has two runtime surfaces:
 
