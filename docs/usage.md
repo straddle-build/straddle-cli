@@ -281,6 +281,34 @@ Use the current command help for request fields. The following input rules apply
 - `charges refund` creates a linked payout for a paid charge. Inspect the request fields with `straddle charges refund --help` before preparing it.
 - `charges upload-authorization-proof` and `payouts upload-authorization-proof` accept `--file` for PDF, PNG, JPEG, DOC, or DOCX documents up to 10 MiB. File validation runs locally; `--dry-run` describes the file without printing its contents.
 
+## Use the hosted MCP over stdio
+
+`straddle mcp stdio` forwards newline-delimited MCP JSON-RPC messages over standard input and output to `https://mcp.straddle.com/mcp` using the credential saved in `config.toml`. It opens no listening TCP sockets, ignores `STRADDLE_API_KEY`, refuses HTTP redirects so credentials never leave the pinned origin, and exits cleanly when stdin closes.
+
+```sh
+straddle mcp stdio --env sandbox     # Sandbox (reads [environments.sandbox])
+straddle mcp stdio --env production  # Production masked read-only (reads [environments.production])
+```
+
+Without `--env`, the command uses `STRADDLE_ENVIRONMENT` or defaults to Sandbox. It reads only `api_key` from the selected environment's section, never a top-level credential. If the key is missing or its environment claim names the other environment, the command prints one error line to stderr and exits `4` before reading stdin. The hosted server verifies keys without a readable claim.
+
+Tool requests are live. The forwarder accepts only `--env` and `--config`. Other CLI options, including `--dry-run`, `--account`, and `--profile`, exit `2` before the command sends a request. To select an account, pass `accountId` to a tool that accepts it.
+
+For clients that use `mcpServers` JSON, such as Claude Code and Cursor, configure the client to launch the forwarder without an API key:
+
+```json
+{
+  "mcpServers": {
+    "straddle": {
+      "command": "straddle",
+      "args": ["mcp", "stdio", "--env", "sandbox"]
+    }
+  }
+}
+```
+
+For Production read-only access, pass `"args": ["mcp", "stdio", "--env", "production"]` after saving a Production key with `straddle auth set-token --env production --stdin`.
+
 ## Troubleshoot a command
 
 Use the following checks for common failures.

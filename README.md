@@ -202,6 +202,17 @@ straddle customers list --page-size 1 --data-source live --dry-run --agent
 
 A live production write asks a terminal user to type `yes`. Scripts and agents must pass `--yes` deliberately, for example `straddle customers delete <id> --agent --yes`. Without terminal input, or with `--no-input`, an unconfirmed production write exits 2 without sending the request. Sandbox writes and `--dry-run` previews need no production consent. See the [confirmation design and compatibility changes](docs/production-write-confirmation.md).
 
+### Hosted MCP over stdio
+
+Connect MCP-compatible coding agents to Straddle's hosted MCP server (`https://mcp.straddle.com/mcp`) using your saved CLI credentials without putting an API key in agent environment variables or client config files:
+
+```sh
+straddle mcp stdio --env sandbox     # Sandbox, even if STRADDLE_ENVIRONMENT is set
+straddle mcp stdio --env production  # Production (masked read-only)
+```
+
+The forwarder reads only the saved `[environments.<env>]` credential from `config.toml`, opens no listening TCP sockets, and exits when stdin closes. See [Use the hosted MCP over stdio](docs/usage.md#use-the-hosted-mcp-over-stdio) for client configuration examples.
+
 The repository's [CLI skill](SKILL.md) teaches coding agents to discover commands and use the CLI. Install it with the [skills CLI](https://github.com/vercel-labs/skills):
 
 ```sh
