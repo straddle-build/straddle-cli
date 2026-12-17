@@ -5,6 +5,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -36,6 +37,7 @@ func markStoreScoped(cmd *cobra.Command) *cobra.Command {
 
 type storeSelection struct {
 	configPath     string
+	environment    string
 	account        string
 	accountChanged bool
 	// platform is the sticky context read once when the command started;
@@ -60,6 +62,7 @@ func recordStoreSelection(cmd *cobra.Command, f *rootFlags, platform straddleacc
 	}
 	cmd.SetContext(context.WithValue(ctx, storeSelectionKey{}, storeSelection{
 		configPath:     f.configPath,
+		environment:    f.environment,
 		account:        f.straddleAccount,
 		accountChanged: cmd.Flags().Changed("account"),
 		platform:       platform,
@@ -107,9 +110,18 @@ func localStoreScope(ctx context.Context) (store.Scope, error) {
 			return scope, nil
 		}
 	}
-	cfg, err := config.Load(selectionFrom(ctx).configPath)
+	selection := selectionFrom(ctx)
+	cfg, err := config.Load(selection.configPath)
 	if err != nil {
+		if errors.Is(err, config.ErrInvalidEnvironment) {
+			return store.Scope{}, usageErr(err)
+		}
 		return store.Scope{}, configErr(err)
+	}
+	if selection.environment != "" {
+		if err := cfg.SetRuntimeEnvironment(selection.environment); err != nil {
+			return store.Scope{}, usageErr(err)
+		}
 	}
 	return storeScopeFor(ctx, cfg.EffectiveBaseURL(), cfg.EffectiveTemplateVars())
 }

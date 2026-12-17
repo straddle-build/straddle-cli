@@ -327,6 +327,34 @@ func TestWebhookListenRawPayloadSigningAndWriteEnv(t *testing.T) {
 		t.Fatalf("run 2 output unexpected:\n%s\n%s", stdout2, stderr2)
 	}
 
+	// Run 2b: exporting the same secret from .env (e.g. via direnv) also reuses cleanly without exit 10.
+	savedSecret, ok, err := cliutil.ReadEnvSecret(envPath, webhookSecretEnv)
+	if err != nil || !ok {
+		t.Fatalf("read saved secret: ok=%v err=%v", ok, err)
+	}
+	t.Setenv(webhookSecretEnv, savedSecret)
+	ctx2b, cancel2b := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2b()
+	mu.Lock()
+	received = nil
+	expectedCount = 1
+	runCancel = cancel2b
+	mu.Unlock()
+
+	stdout2b, stderr2b, err := runWebhookListenCmdForTest(
+		t, ctx2b, wssURLFor(streamSrv), tlsConfigForServer(t, streamSrv),
+		strings.TrimPrefix(localSrv.URL, "http://")+"/api/webhooks/straddle",
+		"--write-env", envPath,
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("run 2b (exported same secret): %v\nstdout:\n%s\nstderr:\n%s", err, stdout2b, stderr2b)
+	}
+	if !strings.Contains(stdout2b, `"action":"reused"`) || !strings.Contains(stdout2b, `"restart_required":false`) {
+		t.Fatalf("run 2b output unexpected:\n%s\n%s", stdout2b, stderr2b)
+	}
+	t.Setenv(webhookSecretEnv, "")
+
 	// Run 3: --force rotates the secret in .env and signs deliveries with the new value.
 	ctx3, cancel3 := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel3()
@@ -425,8 +453,8 @@ func TestWebhookListenPreFlightRejections(t *testing.T) {
 			args                                 []string
 		}{
 			{name: "production env", envVar: "production", args: []string{"--yes"}},
+			{name: "production --env flag", args: []string{"--env", "production", "--yes"}},
 			{name: "staging env", envVar: "staging"},
-			{name: "config production env", configTOML: "[template_vars]\nenvironment = \"production\"\n", args: []string{"--yes"}},
 			{name: "config production base_url", configTOML: "base_url = \"https://production.straddle.com\"\n", args: []string{"--yes"}},
 			{name: "custom base url", baseURLEnv: "https://custom.example.com"},
 			{name: "loopback base url", baseURLEnv: "http://127.0.0.1:8080"},
@@ -457,6 +485,18 @@ func TestWebhookListenPreFlightRejections(t *testing.T) {
 					t.Fatal("rejected run wrote --write-env file")
 				}
 			})
+		}
+	})
+
+	t.Run("production JWT key rejected locally before dialing", func(t *testing.T) {
+		setupWebhookListenEnv(t)
+		t.Setenv("STRADDLE_API_KEY", "eyJhbGciOiJIUzI1NiJ9.eyJlbnZpcm9ubWVudCI6InByb2R1Y3Rpb24ifQ.sig")
+		envPath := filepath.Join(t.TempDir(), ".env")
+		if _, _, err := runWebhookListenCmdForTest(t, context.Background(), streamURL, streamTLS, "http://localhost:3001/hook", "--write-env", envPath); ExitCode(err) != 10 {
+			t.Fatalf("production JWT key exit=%d (%v), want 10", ExitCode(err), err)
+		}
+		if _, statErr := os.Stat(envPath); !os.IsNotExist(statErr) {
+			t.Fatal("production JWT key rejection wrote --write-env file")
 		}
 	})
 

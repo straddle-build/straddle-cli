@@ -4,6 +4,7 @@ package cli
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -61,6 +62,7 @@ type rootFlags struct {
 	allowPartialFailure bool
 	selectFields        string
 	configPath          string
+	environment         string
 	profileName         string
 	deliverSpec         string
 	timeout             time.Duration
@@ -234,6 +236,7 @@ See README.md or the bundled SKILL.md for recipes.`,
 	rootCmd.PersistentFlags().BoolVar(&flags.plain, "plain", false, "Output as plain tab-separated text")
 	rootCmd.PersistentFlags().BoolVar(&flags.quiet, "quiet", false, "Bare output, one value per line")
 	rootCmd.PersistentFlags().StringVar(&flags.configPath, "config", "", "Config file path")
+	rootCmd.PersistentFlags().StringVar(&flags.environment, "env", "", "Straddle environment: sandbox (default) or production")
 	rootCmd.PersistentFlags().DurationVar(&flags.timeout, "timeout", 30*time.Second, "Request timeout")
 	rootCmd.PersistentFlags().BoolVar(&flags.dryRun, "dry-run", false, "Show request without sending")
 	rootCmd.PersistentFlags().BoolVar(&flags.noCache, "no-cache", false, "Bypass response cache")
@@ -282,6 +285,18 @@ See README.md or the bundled SKILL.md for recipes.`,
 		}
 		if err := cliutil.ValidateRateLimit(flags.rateLimit); err != nil {
 			return usageErr(err)
+		}
+		if cmd.Flags().Changed("env") || flags.environment != "" {
+			env, err := config.ValidateEnvironment(flags.environment)
+			if err != nil {
+				return usageErr(err)
+			}
+			flags.environment = env
+		}
+		if rawEnv := strings.TrimSpace(os.Getenv("STRADDLE_ENVIRONMENT")); rawEnv != "" {
+			if _, err := config.ValidateEnvironment(rawEnv); err != nil {
+				return usageErr(err)
+			}
 		}
 		if flags.agent {
 			if !cmd.Flags().Changed("json") {
@@ -372,10 +387,34 @@ func ExitCode(err error) int {
 	return 1
 }
 
-func (f *rootFlags) newClient() (*client.Client, error) {
+func (f *rootFlags) loadConfig() (*config.Config, error) {
+	if f.environment != "" {
+		if _, err := config.ValidateEnvironment(f.environment); err != nil {
+			return nil, usageErr(err)
+		}
+	}
 	cfg, err := config.Load(f.configPath)
 	if err != nil {
+		if errors.Is(err, config.ErrInvalidEnvironment) {
+			return nil, usageErr(err)
+		}
 		return nil, configErr(err)
+	}
+	if f.environment != "" {
+		if err := cfg.SetRuntimeEnvironment(f.environment); err != nil {
+			return nil, usageErr(err)
+		}
+	}
+	return cfg, nil
+}
+
+func (f *rootFlags) newClient() (*client.Client, error) {
+	cfg, err := f.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateActiveAuth(); err != nil {
+		return nil, authErr(err)
 	}
 	applyStraddleAccount(cfg, f)
 	c := client.New(cfg, f.timeout, f.rateLimit)

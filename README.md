@@ -40,16 +40,31 @@ The result contains `customers`, `paykeys`, and `charges_payouts` arrays with th
 
 ## Authentication
 
-Get a sandbox API key from **Developer > API Keys** in the [Straddle dashboard](https://dashboard.straddle.com). In Bash or Zsh, replace the placeholder with that key and select sandbox:
+Log in to Sandbox from your browser with PKCE:
+
+```sh
+straddle auth login
+```
+
+On SSH or headless sessions, pass `--paste` to copy a one-shot code from the browser. `auth login` provisions Sandbox credentials only, saves them under `[environments.sandbox]` in `config.toml`, and records non-secret workspace metadata in `platform.toml`.
+
+To write your saved Sandbox credentials to a gitignored `.env` file for local development:
+
+```sh
+straddle auth write-env --file .env.local
+```
+
+You can also supply a key via `STRADDLE_API_KEY` or pipe one into `config.toml` without putting it in shell history or process arguments:
 
 ```sh
 export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"
 export STRADDLE_ENVIRONMENT=sandbox
+
+op read "op://Vault/Straddle/api-key" | straddle auth set-token --stdin
+op read "op://Vault/Straddle/prod-api-key" | straddle auth set-token --env production --stdin
 ```
 
-Sandbox keys authenticate against `https://sandbox.straddle.com`. Production uses `https://production.straddle.com` and a separate key. The CLI defaults to sandbox; setting the environment explicitly makes the target clear in scripts.
-
-To save a key locally without putting it in shell history or process arguments, pipe it to `straddle auth set-token --stdin` (for example, `op read "op://Vault/Straddle/api-key" | straddle auth set-token --stdin`). An exported `STRADDLE_API_KEY` takes precedence over a saved token. See [authentication and configuration](docs/usage.md#configure-authentication) for PowerShell, saved credentials, and configuration paths, or the [API authentication guide](https://docs.straddle.com/api-reference/authentication) for key management.
+Sandbox is always the default environment (`--env` overrides `STRADDLE_ENVIRONMENT`, which overrides the `sandbox` default). `[environments.sandbox]` and `[environments.production]` are stored separately, and keys whose JWT `environment` claim does not match the target environment are rejected before saving or sending requests. An exported `STRADDLE_API_KEY` takes precedence over a saved token. See [authentication and configuration](docs/usage.md#configure-authentication) for PowerShell, saved credentials, and configuration paths, or the [API authentication guide](https://docs.straddle.com/api-reference/authentication) for key management.
 
 ## Choose your account context
 

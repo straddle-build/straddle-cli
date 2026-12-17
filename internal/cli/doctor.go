@@ -151,17 +151,24 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 			report := map[string]any{}
 
 			// Check config
-			cfg, err := config.Load(flags.configPath)
+			cfg, err := flags.loadConfig()
 			if err != nil {
+				if errors.Is(err, config.ErrInvalidEnvironment) {
+					return err
+				}
 				report["config"] = fmt.Sprintf("error: %s", err)
 			} else {
 				report["config"] = "ok"
 				report["config_path"] = cfg.Path
 				report["base_url"] = cfg.EffectiveBaseURL()
 				if conflict, ok := cfg.EnvironmentConflict(); ok {
+					selector := "STRADDLE_ENVIRONMENT=" + conflict.Environment
+					if flags.environment != "" {
+						selector = "--env " + conflict.Environment
+					}
 					report["environment_conflict"] = doctorEnvironmentConflict{
-						Detail: fmt.Sprintf("STRADDLE_BASE_URL overrides STRADDLE_ENVIRONMENT=%s: requests go to %s, not %s. Unset one of them.",
-							conflict.Environment, conflict.ResolvedOrigin, conflict.EnvironmentOrigin),
+						Detail: fmt.Sprintf("STRADDLE_BASE_URL overrides %s: requests go to %s, not %s. Unset STRADDLE_BASE_URL to use %s.",
+							selector, conflict.ResolvedOrigin, conflict.EnvironmentOrigin, selector),
 						Environment:       conflict.Environment,
 						EnvironmentOrigin: conflict.EnvironmentOrigin,
 						ResolvedOrigin:    conflict.ResolvedOrigin,
@@ -230,7 +237,26 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 			// reachability verdict matches what real commands experience.
 			if cfg != nil && cfg.EffectiveBaseURL() != "" {
 				c, clientErr := flags.newClient()
-				if clientErr != nil {
+				if errors.Is(clientErr, config.ErrEnvironmentMismatch) {
+					report["api"] = "skipped (wrong environment)"
+					verification := doctorAuthVerification{
+						Status: doctorAuthWrongEnvironment,
+						Detail: clientErr.Error(),
+					}
+					if runtimeCtx.Environment != nil {
+						verification.Origin = *runtimeCtx.Environment
+					}
+					if cfg.Environment() == config.EnvProduction {
+						verification.KeyOrigin = "https://sandbox.straddle.com"
+					} else {
+						verification.KeyOrigin = "https://production.straddle.com"
+					}
+					report["credentials"] = verification.summary()
+					if verifyAuth {
+						report["auth_verification"] = verification
+						report["capabilities"] = doctorCapabilities{Detail: "credentials were not verified"}
+					}
+				} else if clientErr != nil {
 					report["api"] = fmt.Sprintf("client init error: %s", clientErr)
 				} else {
 					// The reachability probe must dial the network — a cached

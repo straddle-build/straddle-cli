@@ -87,9 +87,9 @@ host and port (localhost:3001/webhooks, 127.0.0.1:3001/webhooks,
 
 Forwarding needs a signing secret (whsec_...). The secret comes from
 STRADDLE_WEBHOOK_SECRET, or stdin with --secret-stdin. --write-env <path>
-saves the secret to an env file (generating one if none is configured) and
-refuses to replace an existing secret without --force. The secret and the
-signatures are never printed.
+saves the secret to an env file (generating one if none is configured),
+reuses a valid secret already saved there, and replaces it only with
+--force. The secret and the signatures are never printed.
 
 The stream is live and best effort with no replay. Listen runs only against
 Sandbox, rejects custom API origins, proxies, redirects, and active account
@@ -157,9 +157,9 @@ func runWebhookListenCmd(cmd *cobra.Command, flags *rootFlags, args []string, se
 		return usageErr(fmt.Errorf("webhook listen cannot run while a sticky acting account is set; clear it with '%s use-account --clear'", cmd.Root().Name()))
 	}
 
-	cfg, err := config.Load(flags.configPath)
+	cfg, err := flags.loadConfig()
 	if err != nil {
-		return configErr(err)
+		return err
 	}
 	if err := validateWebhookListenSandbox(cfg); err != nil {
 		return err
@@ -289,6 +289,9 @@ func resolveWebhookListenBearer(cfg *config.Config) (string, error) {
 		if b := token[i]; b <= 0x20 || b >= 0x7f || b == ',' {
 			return "", authErr(errors.New("configured credential must be a single Bearer token"))
 		}
+	}
+	if err := config.ValidateKeyEnvironment(config.EnvSandbox, token); err != nil {
+		return "", configErr(err)
 	}
 	return token, nil
 }
@@ -680,12 +683,13 @@ func (l *webhookListener) deliverOne(ctx context.Context, ev webhookListenEvent)
 
 func (f *webhookForwarder) prepareSecret(stdin io.Reader) error {
 	o := f.secretOpts
-	if o.writeEnv != "" && !o.fromStdin && !o.force && strings.TrimSpace(os.Getenv(webhookSecretEnv)) == "" {
+	envRaw := strings.TrimSpace(os.Getenv(webhookSecretEnv))
+	if o.writeEnv != "" && !o.fromStdin && !o.force {
 		saved, ok, err := cliutil.ReadEnvSecret(o.writeEnv, webhookSecretEnv)
 		if err != nil {
 			return configErr(fmt.Errorf("--write-env: %w", err))
 		}
-		if ok {
+		if ok && (envRaw == "" || envRaw == strings.TrimSpace(saved)) {
 			key, err := parseWebhookSecret(saved)
 			if err != nil {
 				return configErr(fmt.Errorf("the signing secret in %s %w (fix it or pass --force to replace it)", o.writeEnv, err))

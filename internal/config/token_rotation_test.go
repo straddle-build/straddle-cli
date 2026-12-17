@@ -42,7 +42,7 @@ func TestSaveTokensReplacesStoredCredentials(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := cfg.SaveTokens("", "", "fixture-new-token", "", time.Time{}); err != nil {
+			if err := cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-new-token"); err != nil {
 				t.Fatal(err)
 			}
 			wantActive := "Bearer fixture-new-token"
@@ -95,7 +95,7 @@ func TestClearTokensClearsSavedAndRuntimeCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cfg.SaveTokens("fixture-client", "fixture-secret", "fixture-access", "fixture-refresh", time.Now()); err != nil {
+	if err := cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-access"); err != nil {
 		t.Fatal(err)
 	}
 	if err := cfg.ClearTokens(); err != nil {
@@ -143,7 +143,7 @@ func TestRotatedTokenAuthenticatesHTTPRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cfg.SaveTokens("", "", "fixture-saved", "", time.Time{}); err != nil {
+	if err := cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-saved"); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ env, want string }{
@@ -205,7 +205,7 @@ func TestPollingSettings(t *testing.T) {
 				t.Errorf("Polling() = %q, %q; want %q, %q", gotURL, gotToken, tc.wantURL, tc.wantToken)
 			}
 
-			if err := cfg.SaveTokens("", "", "fixture-api-token", "", time.Time{}); err != nil {
+			if err := cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-api-token"); err != nil {
 				t.Fatal(err)
 			}
 			data, err := os.ReadFile(path)
@@ -275,7 +275,7 @@ func TestSaveTokensDoesNotPersistBaseURLOverride(t *testing.T) {
 			if cfg.BaseURL == envBaseURL {
 				t.Fatalf("cfg.BaseURL leaked env override %q before save", envBaseURL)
 			}
-			if err := cfg.SaveTokens("", "", "fixture-token", "", time.Time{}); err != nil {
+			if err := cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-token"); err != nil {
 				t.Fatal(err)
 			}
 			data, err := os.ReadFile(path)
@@ -323,7 +323,7 @@ func TestClearTokensDoesNotPersistBaseURLOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cfg.SaveTokens("", "", "fixture-token", "", time.Time{}); err != nil {
+	if err := cfg.SaveEnvironmentKey(config.EnvSandbox, "fixture-token"); err != nil {
 		t.Fatal(err)
 	}
 	if err := cfg.ClearTokens(); err != nil {

@@ -8,6 +8,7 @@ command straddle
   --data-source type=string default="auto" usage="Data source for read commands: auto (live with local fallback), live (API only), local (synced data only)"
   --deliver type=string default="" usage="Route output to a sink: stdout (default), file:<path>, webhook:<url>"
   --dry-run type=bool default="false" usage="Show request without sending"
+  --env type=string default="" usage="Straddle environment: sandbox (default) or production"
   --help type=bool default="false" usage="help for straddle"
   --human-friendly type=bool default="false" usage="Enable colored output and rich formatting"
   --idempotent type=bool default="false" usage="Treat already-existing create results as a successful no-op"
@@ -175,6 +176,11 @@ command straddle api
   --stdin type=bool default="false" usage="Read raw API request body as JSON from stdin"
 command straddle auth
   --help type=bool default="false" usage="help for auth"
+command straddle auth login
+  --ci type=bool default="false" usage="Disable interactive login and exit with STRADDLE_API_KEY instructions"
+  --help type=bool default="false" usage="help for login"
+  --paste type=bool default="false" usage="Use one-shot code paste mode instead of a local callback server"
+  --wait type=duration default="5m0s" usage="Maximum time to wait for browser login"
 command straddle auth logout
   --help type=bool default="false" usage="help for logout"
 command straddle auth set-token
@@ -185,6 +191,10 @@ command straddle auth setup
   --launch type=bool default="false" usage="Open the setup URL in your default browser"
 command straddle auth status
   --help type=bool default="false" usage="help for status"
+command straddle auth write-env
+  --file type=string default=".env.local" usage="Path to gitignored .env file to update"
+  --force type=bool default="false" usage="Replace existing conflicting values in the target file"
+  --help type=bool default="false" usage="help for write-env"
 command straddle bridge
   --help type=bool default="false" usage="help for bridge"
 command straddle bridge create

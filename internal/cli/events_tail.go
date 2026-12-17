@@ -129,9 +129,9 @@ local receiver and generate one if none is configured. Redirects fail.`,
 			if err := opts.validate(); err != nil {
 				return usageErr(err)
 			}
-			cfg, err := config.Load(flags.configPath)
+			cfg, err := flags.loadConfig()
 			if err != nil {
-				return configErr(err)
+				return err
 			}
 			endpoint, err := resolvePollingEndpoint(cfg, opts.pollingURL, opts.consumer, flags.timeout)
 			if err != nil {
