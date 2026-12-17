@@ -13,7 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/straddle-build/straddle-cli/internal/cliutil"
-	"github.com/straddle-build/straddle-cli/internal/config"
+	"github.com/straddle-build/straddle-cli/internal/straddleacct"
 )
 
 func newAuthCmd(flags *rootFlags) *cobra.Command {
@@ -84,40 +84,88 @@ func openSetupURL(url string) error {
 	return c.Start()
 }
 
+type authWorkspaceJSON struct {
+	BusinessName   string  `json:"business_name"`
+	WorkspaceType  string  `json:"workspace_type"`
+	OrganizationID *string `json:"organization_id"`
+	AccountID      *string `json:"account_id"`
+	PlatformID     *string `json:"platform_id"`
+}
+
+func nullableStringPtr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	v := s
+	return &v
+}
+
+func workspaceToJSON(ws *straddleacct.Workspace) *authWorkspaceJSON {
+	if ws == nil {
+		return nil
+	}
+	return &authWorkspaceJSON{
+		BusinessName:   ws.BusinessName,
+		WorkspaceType:  ws.WorkspaceType,
+		OrganizationID: nullableStringPtr(ws.OrganizationID),
+		AccountID:      nullableStringPtr(ws.AccountID),
+		PlatformID:     nullableStringPtr(ws.PlatformID),
+	}
+}
+
 func newAuthStatusCmd(flags *rootFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:     "status",
 		Short:   "Show authentication status",
-		Example: "  straddle auth status",
+		Example: "  straddle auth status\n  straddle auth status --env production --json",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load(flags.configPath)
+			cfg, err := flags.loadConfig()
+			if err != nil {
+				return err
+			}
+			platformCtx, err := straddleacct.LoadContextForConfig(flags.configPath)
 			if err != nil {
 				return configErr(err)
 			}
 
 			w := cmd.OutOrStdout()
 			header := cfg.AuthHeader()
-			authed := header != ""
-			// JSON envelope: {authenticated, verified, source, config}. When not
-			// authenticated, write the envelope first then return authErr
-			// so exit code carries the auth-failure signal.
+			mismatchErr := cfg.ValidateActiveAuth()
+			authed := header != "" && mismatchErr == nil
+			env := cfg.Environment()
+			envsConfigured := cfg.EnvironmentsConfigured()
+
 			if flags.asJSON {
 				out := map[string]any{
-					"authenticated": authed,
-					"verified":      false,
-					"source":        cfg.AuthSource,
-					"config":        cfg.Path,
+					"authenticated":           authed,
+					"verified":                false,
+					"source":                  cfg.AuthSource,
+					"config":                  cfg.Path,
+					"environment":             env,
+					"environments_configured": envsConfigured,
+				}
+				if ws := workspaceToJSON(platformCtx.Workspace); ws != nil {
+					out["workspace"] = ws
 				}
 				if printErr := printJSONFiltered(w, out, flags); printErr != nil {
 					return printErr
+				}
+				if mismatchErr != nil {
+					return authErr(mismatchErr)
 				}
 				if !authed {
 					return authErr(fmt.Errorf("no credentials configured"))
 				}
 				return nil
 			}
+			if mismatchErr != nil {
+				fmt.Fprintln(w, red("Not authenticated"))
+				fmt.Fprintf(w, "  Environment: %s\n", env)
+				return authErr(mismatchErr)
+			}
 			if !authed {
 				fmt.Fprintln(w, red("Not authenticated"))
+				fmt.Fprintf(w, "  Environment: %s\n", env)
 				fmt.Fprintln(w, "")
 				fmt.Fprintln(w, "Set your token:")
 				fmt.Fprintln(w, "  export STRADDLE_API_KEY=\"your-token-here\"")
@@ -126,8 +174,12 @@ func newAuthStatusCmd(flags *rootFlags) *cobra.Command {
 			}
 
 			fmt.Fprintln(w, green("Credentials present (not verified)"))
+			fmt.Fprintf(w, "  Environment: %s\n", env)
 			fmt.Fprintf(w, "  Source: %s\n", cfg.AuthSource)
 			fmt.Fprintf(w, "  Config: %s\n", cfg.Path)
+			if platformCtx.Workspace != nil && platformCtx.Workspace.BusinessName != "" {
+				fmt.Fprintf(w, "  Workspace: %s (%s)\n", platformCtx.Workspace.BusinessName, platformCtx.Workspace.WorkspaceType)
+			}
 			return nil
 		},
 	}
@@ -155,23 +207,24 @@ shell history, or process listings.`,
 				return err
 			}
 
-			cfg, err := config.Load(flags.configPath)
+			cfg, err := flags.loadConfig()
 			if err != nil {
-				return configErr(err)
+				return err
 			}
-
-			if err := cfg.SaveEnvironmentKey(cfg.Environment(), token); err != nil {
+			env := cfg.Environment()
+			if err := cfg.SaveEnvironmentKey(env, token); err != nil {
 				return configErr(fmt.Errorf("saving token: %w", err))
 			}
 
-			// JSON envelope: {saved, config_path}.
+			// JSON envelope: {saved, environment, config_path}.
 			if flags.asJSON {
 				return printWriteJSONFiltered(cmd.OutOrStdout(), map[string]any{
 					"saved":       true,
+					"environment": env,
 					"config_path": cfg.Path,
 				}, flags)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Token saved to %s\n", cfg.Path)
+			fmt.Fprintf(cmd.OutOrStdout(), "Token saved to %s (%s)\n", cfg.Path, env)
 			return nil
 		},
 	}
@@ -217,25 +270,32 @@ func newAuthLogoutCmd(flags *rootFlags) *cobra.Command {
 		Short:   "Clear stored credentials",
 		Example: "  straddle auth logout",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load(flags.configPath)
+			cfg, err := flags.loadConfig()
 			if err != nil {
-				return configErr(err)
+				return err
+			}
+			envScoped := cmd.Flags().Changed("env")
+			if envScoped {
+				if err := cfg.ClearEnvironmentKey(cfg.Environment()); err != nil {
+					return configErr(fmt.Errorf("clearing token: %w", err))
+				}
+			} else {
+				if err := cfg.ClearTokens(); err != nil {
+					return configErr(fmt.Errorf("clearing tokens: %w", err))
+				}
 			}
 
-			if err := cfg.ClearTokens(); err != nil {
-				return configErr(fmt.Errorf("clearing tokens: %w", err))
-			}
-
-			// Identify which (if any) auth env var is still exported so the
-			// JSON envelope and the human prose can both surface it.
 			envStillSet := ""
-			if envStillSet == "" && os.Getenv("STRADDLE_API_KEY") != "" {
+			if os.Getenv("STRADDLE_API_KEY") != "" {
 				envStillSet = "STRADDLE_API_KEY"
 			}
 
-			// JSON envelope: {cleared: true, note?: "<env_var> env var is still set"}.
+			// JSON envelope: {cleared: true, environment?: "...", note?: "<env_var> env var is still set"}.
 			if flags.asJSON {
 				out := map[string]any{"cleared": true}
+				if envScoped {
+					out["environment"] = cfg.Environment()
+				}
 				if envStillSet != "" {
 					out["note"] = envStillSet + " env var is still set"
 				}
@@ -244,6 +304,10 @@ func newAuthLogoutCmd(flags *rootFlags) *cobra.Command {
 
 			if envStillSet != "" {
 				fmt.Fprintf(cmd.OutOrStdout(), "Config cleared. Note: %s env var is still set.\n", envStillSet)
+				return nil
+			}
+			if envScoped {
+				fmt.Fprintf(cmd.OutOrStdout(), "Logged out of %s. Credentials cleared.\n", cfg.Environment())
 				return nil
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), "Logged out. Credentials cleared.")

@@ -151,8 +151,11 @@ func newDoctorCmd(flags *rootFlags) *cobra.Command {
 			report := map[string]any{}
 
 			// Check config
-			cfg, err := config.Load(flags.configPath)
+			cfg, err := flags.loadConfig()
 			if err != nil {
+				if errors.Is(err, config.ErrInvalidEnvironment) {
+					return err
+				}
 				report["config"] = fmt.Sprintf("error: %s", err)
 			} else {
 				report["config"] = "ok"

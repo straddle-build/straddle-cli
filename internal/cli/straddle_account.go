@@ -33,7 +33,7 @@ const straddleAccountHeader = straddleacct.Header
 // stashes the result on flags for newClient to apply, or returns an actionable
 // usage error when the account is required-but-missing or forbidden-but-given.
 func resolveStraddleAccount(cmd *cobra.Command, f *rootFlags, args []string) error {
-	ctx, err := straddleacct.LoadContext()
+	ctx, err := straddleacct.LoadContextForConfig(f.configPath)
 	if err != nil {
 		return err
 	}
