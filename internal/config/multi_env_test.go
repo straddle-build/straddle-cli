@@ -128,6 +128,43 @@ func TestMultiEnvironmentSlotsAndLegacyMigration(t *testing.T) {
 		}
 	})
 
+	for _, operation := range []string{"save", "logout"} {
+		t.Run(operation+" sandbox preserves legacy production header beside sandbox api_key", func(t *testing.T) {
+			t.Setenv("STRADDLE_API_KEY", "")
+			t.Setenv("STRADDLE_ENVIRONMENT", "")
+			path := filepath.Join(t.TempDir(), "config.toml")
+			legacy := "api_key = '" + sandboxJWT + "'\nauth_header = 'Bearer " + prodJWT + "'\n"
+			if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.EnvironmentsConfigured(); !reflect.DeepEqual(got, []string{"sandbox", "production"}) {
+				t.Errorf("legacy environment inventory: %v", got)
+			}
+			if operation == "save" {
+				err = cfg.SaveEnvironmentKey(config.EnvSandbox, "replacement")
+			} else {
+				err = cfg.ClearEnvironmentKey(config.EnvSandbox)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			reloaded, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := reloaded.SavedKeyForEnvironment(config.EnvProduction); err != nil || got != prodJWT {
+				t.Error("lost the legacy Production key")
+			}
+			if operation == "logout" && reloaded.StraddleApiKey != "" {
+				t.Error("logout left the legacy Sandbox key on disk")
+			}
+		})
+	}
+
 	t.Run("saving sandbox migrates legacy production key instead of dropping it", func(t *testing.T) {
 		t.Setenv("STRADDLE_API_KEY", "")
 		t.Setenv("STRADDLE_BASE_URL", "")

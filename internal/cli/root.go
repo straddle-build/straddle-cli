@@ -286,7 +286,7 @@ See README.md or the bundled SKILL.md for recipes.`,
 		if err := cliutil.ValidateRateLimit(flags.rateLimit); err != nil {
 			return usageErr(err)
 		}
-		if flags.environment != "" {
+		if cmd.Flags().Changed("env") || flags.environment != "" {
 			env, err := config.ValidateEnvironment(flags.environment)
 			if err != nil {
 				return usageErr(err)

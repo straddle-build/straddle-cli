@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+	"github.com/straddle-build/straddle-cli/internal/cliutil"
 )
 
 // defaultBaseURL is the Straddle API base URL. --env or STRADDLE_ENVIRONMENT
@@ -67,12 +68,8 @@ func checkConfigParent(path string) error {
 	}
 }
 
-func Load(configPath string) (*Config, error) {
-	cfg := &Config{
-		BaseURL: defaultBaseURL,
-	}
-
-	// Resolve config path
+// ResolvePath returns the credentials file selected by --config or STRADDLE_CONFIG.
+func ResolvePath(configPath string) string {
 	path := configPath
 	if path == "" {
 		path = os.Getenv("STRADDLE_CONFIG")
@@ -81,7 +78,12 @@ func Load(configPath string) (*Config, error) {
 		home, _ := os.UserHomeDir()
 		path = filepath.Join(home, ".config", "straddle", "config.toml")
 	}
-	cfg.Path = path
+	return path
+}
+
+func Load(configPath string) (*Config, error) {
+	path := ResolvePath(configPath)
+	cfg := &Config{BaseURL: defaultBaseURL, Path: path}
 
 	// Load config file; tolerate only an absent file so a fresh install
 	// bootstraps with defaults without hiding real read failures.
@@ -254,8 +256,8 @@ func (c *Config) ValidateActiveAuth() error {
 
 // SavedKeyForEnvironment returns the saved API key for env from config.toml
 // only (ignoring STRADDLE_API_KEY). Returns ("", nil) when no saved key exists
-// for env, or ErrEnvironmentMismatch when the saved slot or legacy key claims
-// the other environment.
+// for env, or ErrEnvironmentMismatch when a key claims the other environment.
+// A legacy key must explicitly claim env before it can be exported.
 func (c *Config) SavedKeyForEnvironment(env string) (string, error) {
 	env, err := ValidateEnvironment(env)
 	if err != nil {
@@ -267,17 +269,17 @@ func (c *Config) SavedKeyForEnvironment(env string) (string, error) {
 		}
 		return cred.APIKey, nil
 	}
-	if legacy := c.legacyToken(); legacy != "" {
-		if err := ValidateKeyEnvironment(env, legacy); err != nil {
-			return "", err
-		}
+	var mismatch string
+	for _, legacy := range c.legacyTokens() {
 		if claim, ok := KeyEnvironment(legacy); ok {
 			if claim == env {
 				return legacy, nil
 			}
-		} else if env == EnvSandbox {
-			return legacy, nil
+			mismatch = legacy
 		}
+	}
+	if mismatch != "" {
+		return "", ValidateKeyEnvironment(env, mismatch)
 	}
 	return "", nil
 }
@@ -287,17 +289,17 @@ func (c *Config) SavedKeyForEnvironment(env string) (string, error) {
 func (c *Config) EnvironmentsConfigured() []string {
 	hasSandbox := c.Environments[EnvSandbox].APIKey != ""
 	hasProd := c.Environments[EnvProduction].APIKey != ""
-	if legacy := c.legacyToken(); legacy != "" {
-		if claim, ok := KeyEnvironment(legacy); ok {
-			if claim == EnvProduction {
-				hasProd = true
-			} else {
-				hasSandbox = true
-			}
+	for _, legacy := range c.legacyTokens() {
+		if legacy == "" {
+			continue
+		}
+		if legacyKeyMatchesEnv(legacy, EnvProduction) {
+			hasProd = true
 		} else {
 			hasSandbox = true
 		}
-	} else if c.AuthHeaderVal != "" {
+	}
+	if c.AuthHeaderVal != "" && bearerTokenFromHeader(c.AuthHeaderVal) == "" {
 		hasSandbox = true
 	}
 	out := make([]string, 0, 2)
@@ -310,14 +312,10 @@ func (c *Config) EnvironmentsConfigured() []string {
 	return out
 }
 
-func (c *Config) legacyToken() string {
-	if c.StraddleApiKey != "" {
-		return c.StraddleApiKey
-	}
-	if c.AccessToken != "" {
-		return c.AccessToken
-	}
-	return bearerTokenFromHeader(c.AuthHeaderVal)
+// Older files can contain credentials for both environments. Consider each
+// field independently, in the order ResolveAuth uses for legacy credentials.
+func (c *Config) legacyTokens() [3]string {
+	return [3]string{bearerTokenFromHeader(c.AuthHeaderVal), c.StraddleApiKey, c.AccessToken}
 }
 
 // AuthHeader returns the Authorization value requests send and updates
@@ -416,15 +414,9 @@ func urlOrigin(raw string) string {
 	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
-// SetRuntimeTemplateVar applies a call-site template override (such as
-// `sync --path-context`) that wins over both config.toml and
-// STRADDLE_ENVIRONMENT for the current process.
+// SetRuntimeTemplateVar applies a request path override. Environment selection
+// belongs to SetRuntimeEnvironment, before credentials are validated.
 func (c *Config) SetRuntimeTemplateVar(key, value string) {
-	if key == "environment" {
-		c.runtimeEnv = value
-		_, c.AuthSource = c.ResolveAuth()
-		return
-	}
 	if c.TemplateVars == nil {
 		c.TemplateVars = map[string]string{}
 	}
@@ -448,7 +440,10 @@ func (c *Config) SaveEnvironmentKey(env, key string) error {
 	if c.Environments == nil {
 		c.Environments = map[string]EnvironmentCredential{}
 	}
-	if legacy := c.legacyToken(); legacy != "" {
+	for _, legacy := range c.legacyTokens() {
+		if legacy == "" {
+			continue
+		}
 		legacyEnv, ok := KeyEnvironment(legacy)
 		if !ok {
 			legacyEnv = EnvSandbox
@@ -475,13 +470,13 @@ func (c *Config) ClearEnvironmentKey(env string) error {
 	if len(c.Environments) == 0 {
 		c.Environments = nil
 	}
-	if legacy := c.legacyToken(); legacy != "" {
-		if legacyKeyMatchesEnv(legacy, env) {
-			c.AuthHeaderVal = ""
-			c.StraddleApiKey = ""
-			c.AccessToken = ""
-		}
-	} else if c.AuthHeaderVal != "" && env == EnvSandbox {
+	if legacyKeyMatchesEnv(c.StraddleApiKey, env) {
+		c.StraddleApiKey = ""
+	}
+	if legacyKeyMatchesEnv(c.AccessToken, env) {
+		c.AccessToken = ""
+	}
+	if legacyKeyMatchesEnv(bearerTokenFromHeader(c.AuthHeaderVal), env) {
 		c.AuthHeaderVal = ""
 	}
 	_, c.AuthSource = c.ResolveAuth()
@@ -502,11 +497,17 @@ func (c *Config) ClearTokens() error {
 
 func (c *Config) save() error {
 	dir := filepath.Dir(c.Path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
 		return fmt.Errorf("creating config dir: %w", err)
 	}
-	if err := restrictToOwner(dir, true); err != nil {
-		return fmt.Errorf("restricting config dir permissions: %w", err)
+	// Only a successful Mkdir gives us ownership of the directory. An
+	// existing --config parent may be shared with other users.
+	if err := os.Mkdir(dir, 0o700); err == nil {
+		if err := cliutil.RestrictToOwner(dir, true); err != nil {
+			return fmt.Errorf("restricting config dir permissions: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("creating config dir: %w", err)
 	}
 	data, err := toml.Marshal(c) //nolint:gosec // persisting tokens to the 0600 config file is the auth feature
 	if err != nil {
@@ -543,7 +544,7 @@ func writeConfigAtomically(path string, data []byte) error {
 		_ = temp.Close()
 		return cleanup(fmt.Errorf("restricting temporary config permissions: %w", err))
 	}
-	if err := restrictToOwner(tempPath, false); err != nil {
+	if err := cliutil.RestrictToOwner(tempPath, false); err != nil {
 		_ = temp.Close()
 		return cleanup(fmt.Errorf("restricting temporary config ACL: %w", err))
 	}

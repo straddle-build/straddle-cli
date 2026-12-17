@@ -39,6 +39,25 @@ func withAuthLoginTestSeams(t *testing.T, isTTY, hasBrowser bool, opener func(st
 	})
 }
 
+func TestAuthLoginDryRunSkipsExchange(t *testing.T) {
+	t.Setenv("CI", "")
+	t.Setenv("STRADDLE_ENVIRONMENT", "")
+	withAuthLoginTestSeams(t, true, false, nil)
+	dashboard := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("dry run contacted Dashboard")
+	}))
+	defer dashboard.Close()
+	t.Setenv("STRADDLE_DASHBOARD_URL", dashboard.URL)
+	path := filepath.Join(t.TempDir(), "config.toml")
+	out, _, err := runAuthCmdForTest(t, path, []string{"auth", "login", "--dry-run", "--paste"}, "one-shot\n")
+	if err != nil || !strings.Contains(out, dashboard.URL+"/cli/connect") {
+		t.Fatalf("login preview = %q, %v", out, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("dry run created a credential file")
+	}
+}
+
 func TestAuthLoginLoopbackSuccess(t *testing.T) {
 	sandboxJWT := makeCLITestJWT(t, "sandbox")
 	var capturedChallenge string
@@ -151,6 +170,58 @@ func TestAuthLoginLoopbackSuccess(t *testing.T) {
 	}
 	if plat.IntegrationType != straddleacct.TypeAccount || plat.Workspace == nil || plat.Workspace.BusinessName != "Acme Inc" || plat.Workspace.AccountID != "acct_01" {
 		t.Fatalf("unexpected platform.toml context: %+v", plat)
+	}
+}
+
+func TestAuthLoginPreservesProductionSettings(t *testing.T) {
+	t.Setenv("CI", "")
+	t.Setenv("STRADDLE_ENVIRONMENT", "")
+	t.Setenv("STRADDLE_PLATFORM_CONFIG", "")
+	withAuthLoginTestSeams(t, true, false, nil)
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := straddleacct.SaveContextForConfig(path, straddleacct.Context{
+		IntegrationType: straddleacct.TypeSaaS,
+		CurrentAccount:  "acct_existing",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sandbox := makeCLITestJWT(t, "sandbox")
+	production := makeCLITestJWT(t, "production")
+	dashboard := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Another terminal saves a Production credential during browser approval.
+		if err := os.WriteFile(path, []byte("[environments.production]\napi_key = '"+production+"'\n"), 0o600); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"api_key": sandbox, "environment": "sandbox",
+			"workspace": map[string]string{"workspace_type": "direct", "account_id": "acct_sandbox"},
+		})
+	}))
+	defer dashboard.Close()
+	t.Setenv("STRADDLE_DASHBOARD_URL", dashboard.URL)
+	_, stderr, err := runAuthCmdForTest(t, path, []string{"auth", "login", "--paste"}, "one-shot\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform, err := straddleacct.LoadContextForConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if platform.IntegrationType != straddleacct.TypeSaaS || platform.CurrentAccount != "acct_existing" ||
+		platform.Workspace == nil || platform.Workspace.AccountID != "acct_sandbox" {
+		t.Errorf("expected existing SaaS policy and new Sandbox workspace, got %+v", platform)
+	}
+	if !strings.Contains(stderr, "keeping integration_type saas") {
+		t.Error("missing warning about the shared integration type")
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Environments["production"].APIKey != production || cfg.Environments["sandbox"].APIKey != sandbox {
+		t.Error("login did not preserve both saved credentials")
 	}
 }
 

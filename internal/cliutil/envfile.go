@@ -52,17 +52,22 @@ func HasBrowserBundledPrefix(key string) bool {
 	return false
 }
 
-// FindBrowserBundledVar returns the first non-comment variable in contents
-// that combines a browser-bundled prefix with baseKey (e.g. NEXT_PUBLIC_STRADDLE_API_KEY).
+// FindBrowserBundledVar detects public names and dotenv references to baseKey.
 func FindBrowserBundledVar(contents, baseKey string) (string, bool) {
-	suffix := "_" + strings.ToUpper(strings.TrimSpace(baseKey))
-	for line := range strings.SplitSeq(contents, "\n") {
+	baseKey = strings.ToUpper(strings.TrimSpace(baseKey))
+	suffix := "_" + baseKey
+	for line := range strings.SplitSeq(strings.TrimPrefix(contents, "\ufeff"), "\n") {
 		m := envAssignLine.FindStringSubmatch(line)
 		if m == nil {
 			continue
 		}
 		name := m[1]
-		if HasBrowserBundledPrefix(name) && strings.HasSuffix(strings.ToUpper(name), suffix) {
+		if !HasBrowserBundledPrefix(name) {
+			continue
+		}
+		value := line[len(m[0]):]
+		if strings.HasSuffix(strings.ToUpper(name), suffix) ||
+			strings.Contains(value, "$"+baseKey) || strings.Contains(value, "${"+baseKey+"}") {
 			return name, true
 		}
 	}
@@ -157,6 +162,9 @@ func WriteEnvSecrets(path string, pairs []EnvPair, force, dryRun bool, forbidBro
 	}
 	defer os.Remove(tmp.Name())
 	if err = tmp.Chmod(0o600); err == nil {
+		err = RestrictToOwner(tmp.Name(), false)
+	}
+	if err == nil {
 		_, err = tmp.WriteString(updated)
 	}
 	if err == nil {

@@ -156,7 +156,7 @@ key with 'straddle auth set-token --env production --stdin'.`,
 				return nonInteractiveLoginErr()
 			}
 
-			if cliutil.IsVerifyEnv() {
+			if flags.dryRun || cliutil.IsVerifyEnv() {
 				origin, err := resolveDashboardOrigin()
 				if err != nil {
 					return configErr(err)
@@ -203,6 +203,12 @@ key with 'straddle auth set-token --env production --stdin'.`,
 				return err
 			}
 
+			// Browser approval can take minutes. Preserve credentials saved by
+			// another command while this login was waiting.
+			cfg, err = flags.loadConfig()
+			if err != nil {
+				return err
+			}
 			if err := cfg.SaveEnvironmentKey(config.EnvSandbox, exchangeResp.APIKey); err != nil {
 				return configErr(fmt.Errorf("saving Sandbox key: %w", err))
 			}
@@ -222,7 +228,12 @@ key with 'straddle auth set-token --env production --stdin'.`,
 				}
 				platformCtx.Workspace = ws
 				if intType, ok := straddleacct.IntegrationTypeForWorkspace(ws.WorkspaceType); ok {
-					platformCtx.IntegrationType = intType
+					// This policy also controls Production account headers.
+					if platformCtx.IntegrationType == "" {
+						platformCtx.IntegrationType = intType
+					} else if platformCtx.IntegrationType != intType {
+						fmt.Fprintf(cmd.ErrOrStderr(), "Sandbox workspace uses %s; keeping integration_type %s for both environments.\n", intType, platformCtx.IntegrationType)
+					}
 				}
 				if err := straddleacct.SaveContextForConfig(flags.configPath, platformCtx); err != nil {
 					return configErr(fmt.Errorf("saving workspace metadata: %w", err))

@@ -306,6 +306,8 @@ Use `--all` on paginated list commands. See the authoritative [pagination behavi
 
 Straddle uses a Bearer JWT API key. Sandbox is always the default environment (`--env sandbox|production` > `STRADDLE_ENVIRONMENT` > `sandbox`). Interactive humans can run `straddle auth login` (Sandbox only, PKCE browser flow with `--paste` fallback) and `straddle auth write-env --file .env.local` (Sandbox only, requires a gitignored untracked file). In non-interactive / `--agent` / CI runs, `auth login` exits 4 immediately; supply `STRADDLE_API_KEY` or save a slot via `straddle auth set-token [--env sandbox|production] --stdin`. Sandbox and Production keys are stored in separate `[environments.sandbox]` and `[environments.production]` slots and cross-environment JWT claims are rejected locally before saving or sending requests. Platform (Embed) integrators declare an integration type once and the CLI then scopes calls to the right embedded account automatically. Platform ID, Organization ID, and Account ID are three different identifiers, do not interchange them.
 
+After `auth write-env`, use `straddle auth status --env sandbox --json` to check the saved credential. Never open, print, or copy `.env*` or `config.toml` to verify setup.
+
 Run `straddle doctor --verify-auth --agent` to confirm the key authenticates against the selected environment. Plain `doctor` only reports whether a key is present. Read the following fields:
 
 - `auth_verification.status` is `valid`, `invalid`, `wrong_environment` (the key belongs to the other environment, named in `key_origin`), `error`, or `skipped` under `--dry-run`.

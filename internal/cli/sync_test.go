@@ -113,6 +113,18 @@ func runSyncCommand(t *testing.T, dbPath, baseURL string, args ...string) syncRu
 	}
 }
 
+func TestSyncPathContextCannotSwitchEnvironment(t *testing.T) {
+	api := &fakeStraddleAPI{}
+	result := runSyncCommand(t, filepath.Join(t.TempDir(), "sync.db"), api.start(t).URL,
+		"--env", "sandbox", "--path-context", "environment=production", "--resources", "charges")
+	if result.exitCode != 2 || !strings.Contains(result.err.Error(), "--env") {
+		t.Errorf("expected usage error directing caller to --env, got %v", result.err)
+	}
+	if got := api.takeRequests(); len(got) != 0 {
+		t.Errorf("sync sent requests despite conflicting environment: %v", got)
+	}
+}
+
 // syncSummary is the JSON shape of the {"event":"sync_summary",...} line the
 // sync command emits once per run.
 type syncSummary struct {

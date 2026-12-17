@@ -2,7 +2,7 @@
 
 //go:build windows
 
-package config
+package cliutil
 
 import (
 	"fmt"
@@ -11,9 +11,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// restrictToOwner replaces path's DACL with a protected DACL granting full
+// RestrictToOwner replaces path's DACL with a protected DACL granting full
 // access solely to the current process user's SID, removing inherited ACEs.
-func restrictToOwner(path string, isDir bool) error {
+func RestrictToOwner(path string, isDir bool) error {
 	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return fmt.Errorf("reading current user SID: %w", err)

@@ -114,6 +114,16 @@ func TestAuthMultiEnvStatusSetTokenAndLogout(t *testing.T) {
 			t.Fatalf("auth status leaked API key: %s", statusOut)
 		}
 
+		for _, format := range []string{"--json", "--json=false"} {
+			out, _, err := runAuthCmdForTest(t, cfgPath, []string{"auth", "status", "--env", "production", format}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out, `"workspace"`) || strings.Contains(out, "Workspace:") || strings.Contains(out, "Acme Inc") {
+				t.Errorf("production status %s included the Sandbox workspace", format)
+			}
+		}
+
 		// Scoped logout clears only production slot, keeping sandbox.
 		if _, _, err := runAuthCmdForTest(t, cfgPath, []string{"auth", "logout", "--env", "production", "--json"}, ""); err != nil {
 			t.Fatalf("logout production: %v", err)
@@ -138,6 +148,36 @@ func TestAuthMultiEnvStatusSetTokenAndLogout(t *testing.T) {
 		_, _, err = runAuthCmdForTest(t, cfgPath, []string{"auth", "set-token", "--env", "production", "--stdin"}, sandboxJWT)
 		if ExitCode(err) != 10 || !strings.Contains(err.Error(), "--env sandbox") {
 			t.Fatalf("sandbox key in prod: exit=%d err=%v, want exit 10 with --env sandbox hint", ExitCode(err), err)
+		}
+	})
+
+	t.Run("empty --env cannot log out of inherited production", func(t *testing.T) {
+		t.Setenv("STRADDLE_ENVIRONMENT", "production")
+		path := filepath.Join(t.TempDir(), "config.toml")
+		if _, _, err := runAuthCmdForTest(t, path, []string{"auth", "set-token", "--stdin"}, prodJWT); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := runAuthCmdForTest(t, path, []string{"auth", "logout", "--env", ""}, "")
+		if ExitCode(err) != 2 {
+			t.Errorf("empty --env exit = %d, want 2", ExitCode(err))
+		}
+		if _, _, err := runAuthCmdForTest(t, path, []string{"auth", "status", "--env", "production"}, ""); err != nil {
+			t.Errorf("production credential lost: %v", err)
+		}
+	})
+
+	t.Run("config and platform context cannot overwrite each other", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "platform.toml")
+		original := "[environments.production]\napi_key = '" + prodJWT + "'\n"
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := runAuthCmdForTest(t, path, []string{"setup", "--config", path, "--type", "saas"}, "")
+		if ExitCode(err) != 10 {
+			t.Errorf("overlapping config paths exit = %d, want 10", ExitCode(err))
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != original {
+			t.Error("setup replaced the credential file")
 		}
 	})
 

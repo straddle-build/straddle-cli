@@ -129,12 +129,22 @@ func resolveAndVerifyGitIgnoredEnvPath(filePath string) (string, error) {
 
 	base := filepath.Base(absPath)
 
+	// Git hooks and automation can redirect Git to a different worktree
+	// or index. Never certify a target against that alternate view.
+	for _, key := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"} {
+		if os.Getenv(key) != "" {
+			return "", fmt.Errorf("unset %s before writing credentials so Git can verify the target repository", key)
+		}
+	}
+
 	// Confirm the target is NOT tracked by Git (even if it also matches .gitignore).
-	trackedCmd := exec.Command("git", "-C", dir, "ls-files", "--error-unmatch", "--", base) //nolint:gosec // args are fixed git subcommand plus user-selected file path
-	if err := trackedCmd.Run(); err == nil {
+	trackedCmd := exec.Command("git", "-C", dir, "--literal-pathspecs", "ls-files", "--", base) //nolint:gosec // fixed Git command and literal filename
+	tracked, err := trackedCmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("could not check whether Git tracks %s: %w", absPath, err)
+	}
+	if len(tracked) != 0 {
 		return "", fmt.Errorf("%s is tracked by Git; remove it from the index and add it to .gitignore before writing credentials", absPath)
-	} else if errors.Is(err, exec.ErrNotFound) {
-		return "", errors.New("git is required to verify .gitignore before writing credentials")
 	}
 
 	// Verify the target is matched by .gitignore inside a Git repository.

@@ -17,6 +17,8 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -33,6 +35,17 @@ const straddleAccountHeader = straddleacct.Header
 // stashes the result on flags for newClient to apply, or returns an actionable
 // usage error when the account is required-but-missing or forbidden-but-given.
 func resolveStraddleAccount(cmd *cobra.Command, f *rootFlags, args []string) error {
+	if cmd.Name() == "setup" || cmd.Name() == "use-account" || cmd.Parent() != nil && cmd.Parent().Name() == "auth" {
+		// Saving either TOML document over the other discards credentials
+		// or account scoping. Check aliases as well as a not-yet-created path.
+		credentials := config.ResolvePath(f.configPath)
+		platform := straddleacct.ContextPathForConfig(f.configPath)
+		credInfo, _ := os.Stat(credentials)
+		platformInfo, _ := os.Stat(platform)
+		if filepath.Clean(credentials) == filepath.Clean(platform) || os.SameFile(credInfo, platformInfo) {
+			return configErr(errors.New("credentials and platform settings must use different files; set STRADDLE_PLATFORM_CONFIG to a separate path"))
+		}
+	}
 	ctx, err := straddleacct.LoadContextForConfig(f.configPath)
 	if err != nil {
 		return err
