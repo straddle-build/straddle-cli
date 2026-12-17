@@ -185,7 +185,10 @@ type mcpForwarder struct {
 
 	out    *syncWriter
 	err    *syncWriter
-	cancel context.CancelCauseFunc
+	cancel context.CancelFunc
+
+	outErrOnce sync.Once
+	outErr     error
 
 	headerMu        sync.RWMutex
 	protocolVersion string
@@ -207,9 +210,9 @@ type mcpRPCEnvelope struct {
 }
 
 func (f *mcpForwarder) run(ctx context.Context, in io.Reader) (err error) {
-	ctx, cancel := context.WithCancelCause(ctx)
+	ctx, cancel := context.WithCancel(ctx)
 	f.cancel = cancel
-	defer cancel(nil)
+	defer cancel()
 	linesCh := make(chan mcpStdinLine)
 	go func() {
 		defer close(linesCh)
@@ -240,8 +243,8 @@ func (f *mcpForwarder) run(ctx context.Context, in io.Reader) (err error) {
 	var wg sync.WaitGroup
 	defer func() {
 		wg.Wait()
-		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) && !errors.Is(cause, context.DeadlineExceeded) {
-			err = cause
+		if f.outErr != nil {
+			err = f.outErr
 		}
 	}()
 
@@ -582,7 +585,10 @@ func (f *mcpForwarder) writeSyntheticError(reqID json.RawMessage, code int, msg 
 
 func (f *mcpForwarder) writeLine(line []byte) {
 	if _, err := f.out.Write(line); err != nil {
-		f.cancel(fmt.Errorf("stdout write error: %s", redactMCPError(err.Error(), f.apiKey)))
+		f.outErrOnce.Do(func() {
+			f.outErr = fmt.Errorf("stdout write error: %s", redactMCPError(err.Error(), f.apiKey))
+			f.cancel()
+		})
 	}
 }
 

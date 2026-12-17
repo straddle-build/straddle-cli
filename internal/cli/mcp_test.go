@@ -702,6 +702,17 @@ func TestMCPStdio_InvalidFramesStayLocal(t *testing.T) {
 	}
 }
 
+func TestMCPStdio_StdinReadError(t *testing.T) {
+	t.Setenv("STRADDLE_ENVIRONMENT", "")
+	path := writeMCPConfig(t, "[environments.sandbox]\napi_key='opaque-test-key'\n")
+	in := iotest.ErrReader(errors.New("failed reading opaque-test-key"))
+	out, stderr, err := runMCPStdioCommand(t, []string{"mcp", "stdio", "--config", path}, in)
+	if err == nil || !strings.Contains(err.Error(), "stdin read error") || out != "" ||
+		strings.Contains(err.Error(), "opaque-test-key") || strings.Contains(stderr, "opaque-test-key") {
+		t.Fatal("expected a redacted stdin read error and no stdout")
+	}
+}
+
 func TestMCPStdio_BrokenOutputStopsSession(t *testing.T) {
 	t.Setenv("STRADDLE_ENVIRONMENT", "")
 	path := writeMCPConfig(t, "[environments.sandbox]\napi_key='opaque-test-key'\n")
@@ -931,48 +942,58 @@ func TestMCPStdio_ConcurrentRequestsAtomicLinesAndEOFDrain(t *testing.T) {
 }
 
 func TestMCPStdio_ContextCancelExitsCleanly(t *testing.T) {
-	t.Setenv("STRADDLE_API_KEY", "")
-	t.Setenv("STRADDLE_ENVIRONMENT", "")
-	sandboxKey := makeMCPTestJWT(t, "sandbox", "acct_sandbox_06")
-	cfgPath := writeMCPConfig(t, fmt.Sprintf("[environments.sandbox]\napi_key = %q\n", sandboxKey))
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"plain cancellation", nil},
+		{"signal-like parent cause", errors.New("terminated signal received")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STRADDLE_API_KEY", "")
+			t.Setenv("STRADDLE_ENVIRONMENT", "")
+			sandboxKey := makeMCPTestJWT(t, "sandbox", "acct_sandbox_06")
+			cfgPath := writeMCPConfig(t, fmt.Sprintf("[environments.sandbox]\napi_key = %q\n", sandboxKey))
 
-	started := make(chan struct{})
-	withMCPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		close(started)
-		<-r.Context().Done()
-	})
+			started := make(chan struct{})
+			withMCPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				close(started)
+				<-r.Context().Done()
+			})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	pr, pw := io.Pipe()
-	t.Cleanup(func() { _ = pw.Close() })
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			pr, pw := io.Pipe()
+			t.Cleanup(func() { _ = pw.Close() })
 
-	var outBuf, errBuf bytes.Buffer
-	done := make(chan error, 1)
-	go func() {
-		root := RootCmd()
-		root.SetArgs([]string{"mcp", "stdio", "--config", cfgPath})
-		root.SetIn(pr)
-		root.SetOut(&outBuf)
-		root.SetErr(&errBuf)
-		done <- root.ExecuteContext(ctx)
-	}()
+			var outBuf, errBuf bytes.Buffer
+			done := make(chan error, 1)
+			go func() {
+				root := RootCmd()
+				root.SetArgs([]string{"mcp", "stdio", "--config", cfgPath})
+				root.SetIn(pr)
+				root.SetOut(&outBuf)
+				root.SetErr(&errBuf)
+				done <- root.ExecuteContext(ctx)
+			}()
 
-	_, _ = io.WriteString(pw, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n")
-	select {
-	case <-started:
-	case <-time.After(3 * time.Second):
-		t.Fatal("POST did not reach the server")
-	}
-	cancel()
+			_, _ = io.WriteString(pw, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n")
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("POST did not reach the server")
+			}
+			cancel(tc.cause)
 
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("expected clean exit on context cancel, got %v (stderr=%q)", err, errBuf.String())
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("mcp stdio did not exit promptly after context cancel")
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("expected clean exit on context cancel, got %v (stderr=%q)", err, errBuf.String())
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("mcp stdio did not exit promptly after context cancel")
+			}
+		})
 	}
 }
