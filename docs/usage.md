@@ -47,7 +47,24 @@ See [Contributing](../CONTRIBUTING.md) for the development checks.
 
 ## Configure authentication
 
-Set a sandbox API key from the [Straddle dashboard](https://dashboard.straddle.com). In Bash or Zsh:
+Authenticate to Sandbox via the browser:
+
+```sh
+straddle auth login
+straddle auth login --paste   # SSH / headless one-shot code flow
+```
+
+`auth login` provisions Sandbox keys only, uses OAuth PKCE (`S256`), and exits with code 4 in non-interactive shells (`--no-input`, `--ci`, `--agent`, `CI=true`, or non-TTY stdin) without opening a browser or local socket.
+
+To write saved Sandbox credentials (`STRADDLE_ENVIRONMENT=sandbox` and `STRADDLE_API_KEY`) into a gitignored `.env` file:
+
+```sh
+straddle auth write-env --file .env.local
+```
+
+`auth write-env` is Sandbox-only, fails closed unless the target file is gitignored and untracked, refuses browser-bundled prefixes (`NEXT_PUBLIC_`, `VITE_`, `PUBLIC_`, `REACT_APP_`), and treats identical existing values as an idempotent no-op.
+
+Alternatively, export an API key from the [Straddle dashboard](https://dashboard.straddle.com). In Bash or Zsh:
 
 ```sh
 export STRADDLE_API_KEY="YOUR_SANDBOX_API_KEY"
@@ -65,24 +82,25 @@ To save a token across shell sessions without putting it in command arguments or
 
 ```sh
 op read "op://Vault/Straddle/api-key" | straddle auth set-token --stdin
+op read "op://Vault/Straddle/prod-api-key" | straddle auth set-token --env production --stdin
 ```
 
-`--stdin` reads up to 64 KiB from standard input and trims trailing newlines. `auth set-token` replaces all saved credentials in the configuration file, including credentials saved by earlier versions. The file uses owner-only permissions. An exported `STRADDLE_API_KEY` takes precedence; the command saves only the token you pass.
+`--stdin` reads up to 64 KiB from standard input and trims trailing newlines. `auth set-token` writes only the selected environment slot (`[environments.sandbox]` or `[environments.production]`) without overwriting the other slot, and rejects keys whose JWT `environment` claim does not match `--env`. The config file uses owner-only permissions on Unix (`0600`) and an owner-only protected DACL on Windows. An exported `STRADDLE_API_KEY` takes precedence; the command saves only the token you pass.
 
 Saved credentials live at `~/.config/straddle/config.toml`. Set `STRADDLE_CONFIG` or use `--config` to choose another file. Saves are atomic. A resolvable symlink keeps its link and replaces the target; a dangling or unresolvable link causes the save to fail.
 
-`straddle auth logout` clears saved credentials, including a saved notification polling token. Unset exported credentials separately when ending a shell session's authentication.
+`straddle auth logout` clears all saved credentials (including a saved notification polling token); pass `--env sandbox` or `--env production` to clear a single slot. Unset exported credentials separately when ending a shell session's authentication.
 
 ### Choose an API environment
 
-The default base URL is `https://{environment}.straddle.com`. `STRADDLE_ENVIRONMENT` replaces the placeholder and defaults to `sandbox`.
+The default base URL is `https://{environment}.straddle.com`. Sandbox is always the default environment. Select Production explicitly with `--env production` or `STRADDLE_ENVIRONMENT=production` (`--env` takes precedence over `STRADDLE_ENVIRONMENT`). Values other than `sandbox` or `production` exit with code 2.
 
 | Environment | Base URL | Key |
 | --- | --- | --- |
 | Sandbox | `https://sandbox.straddle.com` | Sandbox API key |
 | Production | `https://production.straddle.com` | Production API key |
 
-`STRADDLE_BASE_URL` overrides the base URL. An existing override continues to control the target even after you change `STRADDLE_ENVIRONMENT`; `straddle doctor` reports an environment conflict when the two select different origins. API targets require HTTPS, with HTTP allowed for loopback test servers.
+`STRADDLE_BASE_URL` overrides the base URL. An existing override continues to control the target even after you change `--env` or `STRADDLE_ENVIRONMENT`; `straddle doctor` reports an environment conflict when the two select different origins. API targets require HTTPS, with HTTP allowed for loopback test servers.
 
 ### Set request headers
 

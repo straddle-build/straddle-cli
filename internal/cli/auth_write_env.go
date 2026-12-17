@@ -17,7 +17,7 @@ import (
 
 const (
 	envVarStraddleEnvironment = "STRADDLE_ENVIRONMENT"
-	envVarStraddleAPIKey      = "STRADDLE_API_KEY"
+	envVarStraddleAPIKey      = "STRADDLE_API_KEY" //nolint:gosec // environment variable name, not a credential value
 )
 
 func newAuthWriteEnvCmd(flags *rootFlags) *cobra.Command {
