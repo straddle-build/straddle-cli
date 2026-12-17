@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -121,6 +123,14 @@ func TestMCPStdio_CredentialAndFlagBoundaries(t *testing.T) {
 			forbidKeySub: []string{sandboxKey},
 		},
 		{
+			name:         "legacy sandbox credentials do not satisfy the default environment",
+			toml:         fmt.Sprintf("api_key = %q\naccess_token = %q\nauth_header = %q\n", sandboxKey, sandboxKey, "Bearer "+sandboxKey),
+			args:         []string{"mcp", "stdio"},
+			wantExit:     4,
+			wantErrSub:   "no saved sandbox credential",
+			forbidKeySub: []string{sandboxKey, "mcpsyntheticsig000"},
+		},
+		{
 			name:         "legacy top-level production api_key does not satisfy --env production",
 			toml:         fmt.Sprintf("api_key = %q\n", prodKey),
 			args:         []string{"mcp", "stdio", "--env", "production"},
@@ -205,6 +215,27 @@ func TestMCPStdio_CredentialAndFlagBoundaries(t *testing.T) {
 	}
 }
 
+func TestMCPStdio_RejectsUnsupportedFlagsBeforeReadingInput(t *testing.T) {
+	t.Setenv("STRADDLE_ENVIRONMENT", "")
+	path := writeMCPConfig(t, "[environments.sandbox]\napi_key = 'opaque-test-key'\n")
+	for _, args := range [][]string{
+		{"--account", "acct_test", "mcp", "stdio"},
+		{"mcp", "--profile", "production", "stdio"},
+		{"mcp", "stdio", "--dry-run"},
+		{"mcp", "stdio", "--data-source", "local"},
+		{"mcp", "stdio", "--deliver", "file:output"},
+		{"mcp", "stdio", "--rate-limit", "2"},
+		{"mcp", "stdio", "--timeout", "1s"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			stdout, stderr, err := runMCPStdioCommand(t, append(args, "--config", path), failOnReadReader{t})
+			if err == nil || ExitCode(err) != 2 || stdout != "" || !strings.Contains(stderr, "not supported") {
+				t.Fatalf("expected usage error, got stdout=%q stderr=%q err=%v", stdout, stderr, err)
+			}
+		})
+	}
+}
+
 func TestMCPStdio_SandboxAndProductionHeadersAndProtocol(t *testing.T) {
 	sandboxKey := makeMCPTestJWT(t, "sandbox", "acct_sandbox_02")
 	prodKey := makeMCPTestJWT(t, "production", "acct_prod_02")
@@ -270,37 +301,39 @@ func TestMCPStdio_SandboxAndProductionHeadersAndProtocol(t *testing.T) {
 		// Feed initialize first, wait for response before sending notification and tools/list,
 		// matching real MCP client turn-taking.
 		pr, pw := io.Pipe()
-		var outBuf, errBuf bytes.Buffer
+		defer pw.Close()
+		outR, outW := io.Pipe()
+		defer outR.Close()
+		var errBuf bytes.Buffer
 		done := make(chan error, 1)
 		go func() {
+			defer outW.Close()
+			defer pr.Close()
 			root := RootCmd()
 			root.SetArgs([]string{"mcp", "stdio", "--config", cfgPath})
 			root.SetIn(pr)
-			root.SetOut(&outBuf)
+			root.SetOut(outW)
 			root.SetErr(&errBuf)
 			done <- root.Execute()
 		}()
 
-		initLine := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`
+		initLine := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`
 		_, _ = io.WriteString(pw, "\n   \n"+initLine+"\n")
 
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			mu.Lock()
-			n := len(seen)
-			mu.Unlock()
-			if n >= 1 {
-				break
-			}
-			time.Sleep(5 * time.Millisecond)
+		reader := bufio.NewReader(outR)
+		first, err := reader.ReadString('\n')
+		if err != nil || first != "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}\n" {
+			t.Fatalf("initialize reply = %q, err=%v", first, err)
 		}
-		// Give initialize response a moment to record protocolVersion & sessionID.
-		time.Sleep(25 * time.Millisecond)
 
 		notifLine := `{"jsonrpc":"2.0","method":"notifications/initialized"}`
 		toolsLine := `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
 		_, _ = io.WriteString(pw, notifLine+"\n"+toolsLine+"\n")
 		_ = pw.Close()
+		rest, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		if err := <-done; err != nil {
 			t.Fatalf("unexpected error: %v (stderr=%q)", err, errBuf.String())
@@ -309,15 +342,8 @@ func TestMCPStdio_SandboxAndProductionHeadersAndProtocol(t *testing.T) {
 			t.Fatalf("unexpected stderr: %q", errBuf.String())
 		}
 
-		lines := strings.Split(strings.TrimSuffix(outBuf.String(), "\n"), "\n")
-		if len(lines) != 2 {
-			t.Fatalf("got %d stdout lines (%q), want 2 (202 notification must emit nothing)", len(lines), outBuf.String())
-		}
-		if lines[0] != `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}` {
-			t.Fatalf("line 0 = %q", lines[0])
-		}
-		if lines[1] != `{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}` {
-			t.Fatalf("line 1 = %q", lines[1])
+		if string(rest) != "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}\n" {
+			t.Fatalf("expected only tools/list after initialize, got %q", rest)
 		}
 
 		if len(seen) != 3 {
@@ -349,11 +375,10 @@ func TestMCPStdio_SandboxAndProductionHeadersAndProtocol(t *testing.T) {
 		if seen[0].protocolVersion != "" {
 			t.Fatalf("initialize request itself should not send Mcp-Protocol-Version, got %q", seen[0].protocolVersion)
 		}
-		if seen[2].protocolVersion != "2025-06-18" {
-			t.Fatalf("tools/list Mcp-Protocol-Version = %q, want 2025-06-18", seen[2].protocolVersion)
-		}
-		if seen[2].sessionID != "sess-test-123" {
-			t.Fatalf("tools/list Mcp-Session-Id = %q, want sess-test-123", seen[2].sessionID)
+		for _, req := range seen[1:] {
+			if req.protocolVersion != "2025-06-18" || req.sessionID != "sess-test-123" {
+				t.Fatalf("missing negotiated headers for %s: version=%q session=%q", req.body, req.protocolVersion, req.sessionID)
+			}
 		}
 	})
 
@@ -414,34 +439,6 @@ func TestMCPStdio_SandboxAndProductionHeadersAndProtocol(t *testing.T) {
 			t.Fatalf("Authorization did not use production key")
 		}
 		if stdout != `{"jsonrpc":"2.0","id":"p1","result":{"ok":true}}`+"\n" {
-			t.Fatalf("stdout = %q", stdout)
-		}
-	})
-
-	t.Run("legacy sandbox-claimed api_key works for default sandbox env", func(t *testing.T) {
-		t.Setenv("STRADDLE_API_KEY", "")
-		t.Setenv("STRADDLE_ENVIRONMENT", "")
-		cfgPath := writeMCPConfig(t, fmt.Sprintf("api_key = %q\n", sandboxKey))
-
-		var gotAuth string
-		withMCPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-			gotAuth = r.Header.Get("Authorization")
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":7,"result":{}}`)
-		})
-
-		stdout, _, err := runMCPStdioCommand(
-			t,
-			[]string{"mcp", "stdio", "--config", cfgPath},
-			strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"ping"}`+"\n"),
-		)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if gotAuth != "Bearer "+sandboxKey {
-			t.Fatalf("expected legacy sandbox key in Authorization header")
-		}
-		if stdout != `{"jsonrpc":"2.0","id":7,"result":{}}`+"\n" {
 			t.Fatalf("stdout = %q", stdout)
 		}
 	})
@@ -511,14 +508,14 @@ func TestMCPStdio_ResponseMappingAndRedaction(t *testing.T) {
 
 	t.Run("401 403 503 synthesize JSON-RPC -32001 with exact id and zero key leakage", func(t *testing.T) {
 		t.Setenv("STRADDLE_API_KEY", "")
-		t.Setenv("STRADDLE_ENVIRONMENT", "")
+		t.Setenv("STRADDLE_ENVIRONMENT", "production")
 
 		for _, tc := range []struct {
 			status  int
 			reqID   string
 			wantSub string
 		}{
-			{status: http.StatusUnauthorized, reqID: `"req-401"`, wantSub: "rejected the saved API key"},
+			{status: http.StatusUnauthorized, reqID: `"req-401"`, wantSub: "straddle auth login --env sandbox"},
 			{status: http.StatusForbidden, reqID: `403`, wantSub: "not allowed to read customers"},
 			{status: http.StatusServiceUnavailable, reqID: `503`, wantSub: "could not verify"},
 		} {
@@ -539,7 +536,7 @@ func TestMCPStdio_ResponseMappingAndRedaction(t *testing.T) {
 				)
 				stdout, stderr, err := runMCPStdioCommand(
 					t,
-					[]string{"mcp", "stdio", "--config", cfgPath},
+					[]string{"mcp", "stdio", "--env", "sandbox", "--config", cfgPath},
 					strings.NewReader(input),
 				)
 				if err != nil {
@@ -646,6 +643,121 @@ func TestMCPStdio_ResponseMappingAndRedaction(t *testing.T) {
 	})
 }
 
+func TestMCPStdio_UpstreamReplyBoundaries(t *testing.T) {
+	t.Setenv("STRADDLE_ENVIRONMENT", "")
+	key := makeMCPTestJWT(t, "sandbox", "reply-boundaries")
+	path := writeMCPConfig(t, fmt.Sprintf("[environments.sandbox]\napi_key = %q\n", key))
+	const request = `{"jsonrpc":"2.0","method":"tools/list","id":12}`
+	const result = `{"jsonrpc":"2.0","id":12,"result":{}}`
+	const sse = "text/event-stream"
+	const event = "data: " + result + "\n\n"
+	previous := mcpHTTPTransport
+	t.Cleanup(func() { mcpHTTPTransport = previous })
+	for _, tc := range []struct {
+		name, contentType string
+		status            int
+		body              io.Reader
+		want              string
+	}{
+		{"empty", "application/json", 200, strings.NewReader(""), "invalid JSON-RPC"},
+		{"gateway JSON", "application/json", 200, strings.NewReader(`{"error":"gateway"}`), "invalid JSON-RPC"},
+		{"401 with result", "application/json", 401, strings.NewReader(result), "rejected the saved API key"},
+		{"key in error", "application/json", 400, strings.NewReader(`{"jsonrpc":"2.0","id":12,"error":{"code":-1,"message":"` + key + `"}}`), "credential"},
+		{"key in result", "application/json", 200, strings.NewReader(`{"jsonrpc":"2.0","id":12,"result":{"text":"` + key + `"}}`), "credential"},
+		{"invalid event", sse, 200, strings.NewReader("data: broken\n\n"), "invalid JSON-RPC"},
+		{"incomplete stream", sse, 200, strings.NewReader(": heartbeat\n\n"), "ended before"},
+		{"oversized stream", sse, 200, io.MultiReader(strings.NewReader(strings.Repeat(":"+strings.Repeat("x", 4094)+"\n", 4096)), strings.NewReader(event)), "exceeded"},
+		{"disconnect after result", sse, 200, io.MultiReader(strings.NewReader(event), iotest.ErrReader(io.ErrUnexpectedEOF)), result},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mcpHTTPTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				h := http.Header{"Content-Type": {tc.contentType}}
+				return &http.Response{StatusCode: tc.status, Header: h, Body: io.NopCloser(tc.body)}, nil
+			})
+			out, stderr, err := runMCPStdioCommand(t, []string{"mcp", "stdio", "--config", path}, strings.NewReader(request))
+			if err != nil || stderr != "" || strings.Contains(out, key) || strings.Count(out, "\n") != 1 {
+				t.Fatal("expected one reply with no credential or diagnostics")
+			}
+			if tc.want == result {
+				if out != result+"\n" {
+					t.Fatalf("unexpected result: %s", out)
+				}
+			} else if !strings.Contains(out, `"id":12`) || !strings.Contains(out, `"code":-32001`) || !strings.Contains(out, tc.want) {
+				t.Fatalf("expected correlated %q error, got %s", tc.want, out)
+			}
+		})
+	}
+}
+
+func TestMCPStdio_InvalidFramesStayLocal(t *testing.T) {
+	t.Setenv("STRADDLE_ENVIRONMENT", "")
+	path := writeMCPConfig(t, "[environments.sandbox]\napi_key='opaque-test-key'\n")
+	withMCPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("invalid frame reached hosted endpoint")
+	})
+	input := "[]\nnot-json\n{\"jsonrpc\":\"2.0\",\"method\":\"\xff\"}\n"
+	out, stderr, err := runMCPStdioCommand(t, []string{"mcp", "stdio", "--config", path}, strings.NewReader(input))
+	if err != nil || stderr != "" || strings.Count(out, `"code":-32600`) != 3 {
+		t.Fatalf("expected three local frame errors: %q, %q, %v", out, stderr, err)
+	}
+}
+
+func TestMCPStdio_BrokenOutputStopsSession(t *testing.T) {
+	t.Setenv("STRADDLE_ENVIRONMENT", "")
+	path := writeMCPConfig(t, "[environments.sandbox]\napi_key='opaque-test-key'\n")
+	withMCPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":3,"result":{}}`)
+	})
+	in, send := io.Pipe()
+	defer send.Close()
+	out, write := io.Pipe()
+	_ = out.Close()
+	cmd := RootCmd()
+	cmd.SetArgs([]string{"mcp", "stdio", "--config", path})
+	cmd.SetIn(in)
+	cmd.SetOut(write)
+	cmd.SetErr(io.Discard)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Execute() }()
+	_, _ = io.WriteString(send, `{"jsonrpc":"2.0","id":3,"method":"ping"}`+"\n")
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "stdout write error") {
+			t.Fatalf("expected output failure, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("still accepting input after stdout failed")
+	}
+}
+
+func TestMCPStdio_FailedNegotiationAndExpiry(t *testing.T) {
+	const initialize = `{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-03-26"},"id":1}`
+	const ping = `{"jsonrpc":"2.0","method":"ping","id":2}`
+	steps := []struct {
+		input, wantSession, wantProtocol string
+		status                           int
+		session, body                    string
+	}{
+		{initialize, "", "", 200, "bad", `{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"failed"}}`},
+		{initialize, "", "", 200, "good", `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}`},
+		{ping, "good", "2025-06-18", 503, "bad", ""},
+		{ping, "good", "2025-06-18", 404, "", ""},
+		{initialize, "", "", 200, "fresh", `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}`},
+	}
+	f := &mcpForwarder{endpoint: mcpEndpoint, http: newMCPHTTPClient(), apiKey: "opaque-test-key", out: &syncWriter{w: io.Discard}, err: &syncWriter{w: io.Discard}}
+	for i, step := range steps {
+		f.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get("Mcp-Session-Id") != step.wantSession || r.Header.Get("Mcp-Protocol-Version") != step.wantProtocol {
+				t.Fatalf("unexpected negotiated headers at step %d", i)
+			}
+			h := http.Header{"Content-Type": {"application/json"}, "Mcp-Session-Id": {step.session}}
+			return &http.Response{StatusCode: step.status, Header: h, Body: io.NopCloser(strings.NewReader(step.body))}, nil
+		})
+		f.forwardLine(t.Context(), []byte(step.input))
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -672,25 +784,23 @@ func TestMCPStdio_OversizedLineRejectedLocally(t *testing.T) {
 
 	exactPrefix := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"blob":"`
 	exactSuffix := `"}}`
-	exact64KiB := exactPrefix + strings.Repeat("a", mcpMaxLineBytes-len(exactPrefix)-len(exactSuffix)) + exactSuffix
-	if len(exact64KiB) != mcpMaxLineBytes {
-		t.Fatalf("exact64KiB len = %d, want %d", len(exact64KiB), mcpMaxLineBytes)
-	}
+	const limit = 65536
+	exact64KiB := exactPrefix + strings.Repeat("a", limit-len(exactPrefix)-len(exactSuffix)) + exactSuffix
 	overByOnePrefix := `{"jsonrpc":"2.0","id":98,"method":"tools/call","params":{"blob":"`
-	overByOne := overByOnePrefix + strings.Repeat("b", mcpMaxLineBytes-len(overByOnePrefix)-len(exactSuffix)+1) + exactSuffix
-	if len(overByOne) != mcpMaxLineBytes+1 {
-		t.Fatalf("overByOne len = %d, want %d", len(overByOne), mcpMaxLineBytes+1)
-	}
+	overByOne := overByOnePrefix + strings.Repeat("b", limit-len(overByOnePrefix)-len(exactSuffix)+1) + exactSuffix
 
-	bigPayload := strings.Repeat("x", mcpMaxLineBytes+512)
+	bigPayload := strings.Repeat("x", limit+512)
 	oversizedWithID := fmt.Sprintf(`{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"blob":%q}}`, bigPayload)
 	oversizedNoID := fmt.Sprintf(`{"jsonrpc":"2.0","method":"notifications/log","params":{"blob":%q}}`, bigPayload)
 	validLine := `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+	prefix := `{"jsonrpc":"2.0","method":"tools/call","params":{"blob":"`
+	beforeID := `"},"id":`
+	splitID := prefix + strings.Repeat("x", limit+1-len(prefix)-len(beforeID)) + beforeID + `123}`
 
 	stdout, stderr, err := runMCPStdioCommand(
 		t,
 		[]string{"mcp", "stdio", "--config", cfgPath},
-		strings.NewReader(exact64KiB+"\n"+overByOne+"\n"+oversizedWithID+"\n"+oversizedNoID+"\n"+validLine+"\n"),
+		strings.NewReader(exact64KiB+"\n"+overByOne+"\n"+oversizedWithID+"\n"+oversizedNoID+"\n"+splitID+"\n"+validLine+"\n"),
 	)
 	if err != nil {
 		t.Fatalf("unexpected error: %v (stderr=%q)", err, stderr)
@@ -698,8 +808,8 @@ func TestMCPStdio_OversizedLineRejectedLocally(t *testing.T) {
 	if upstreamHits.Load() != 2 {
 		t.Fatalf("upstream received %d requests, want 2 (exact 64 KiB + ping; oversized lines must not be forwarded)", upstreamHits.Load())
 	}
-	if !strings.Contains(stderr, "exceeds maximum size") {
-		t.Fatalf("expected stderr notice for oversized notification, got %q", stderr)
+	if strings.Count(stderr, "exceeds maximum size") != 2 {
+		t.Fatalf("expected stderr for notification and incomplete numeric id, got %q", stderr)
 	}
 
 	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
@@ -826,11 +936,15 @@ func TestMCPStdio_ContextCancelExitsCleanly(t *testing.T) {
 	sandboxKey := makeMCPTestJWT(t, "sandbox", "acct_sandbox_06")
 	cfgPath := writeMCPConfig(t, fmt.Sprintf("[environments.sandbox]\napi_key = %q\n", sandboxKey))
 
+	started := make(chan struct{})
 	withMCPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(started)
 		<-r.Context().Done()
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() })
 
@@ -845,7 +959,12 @@ func TestMCPStdio_ContextCancelExitsCleanly(t *testing.T) {
 		done <- root.ExecuteContext(ctx)
 	}()
 
-	time.Sleep(25 * time.Millisecond)
+	_, _ = io.WriteString(pw, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}\n")
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("POST did not reach the server")
+	}
 	cancel()
 
 	select {

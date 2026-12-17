@@ -180,8 +180,10 @@ These capabilities aren't available in any other tool for this API.
 
 **mcp** — Connect coding agents to Straddle's hosted MCP server (`https://mcp.straddle.com/mcp`) over stdio using saved `config.toml` credentials, with zero listening TCP sockets.
 
-- `straddle mcp stdio` — Forward MCP JSON-RPC over stdio to Sandbox (default; reads saved `[environments.sandbox]`, ignores `STRADDLE_API_KEY`).
+- `straddle mcp stdio --env sandbox` — Forward MCP JSON-RPC over stdio to Sandbox. Without `--env`, the command uses `STRADDLE_ENVIRONMENT`, then Sandbox.
 - `straddle mcp stdio --env production` — Forward MCP JSON-RPC over stdio to Production in masked read-only mode (reads saved `[environments.production]` only).
+
+Use only `--env` and `--config` with `mcp stdio`. It ignores `STRADDLE_API_KEY` and top-level credentials. Tool requests are live. Pass `accountId` in the arguments of tools that accept it.
 
 **organizations** — Organizations are a powerful feature in Straddle that allow you to manage multiple accounts under a single umbrella. This hierarchical structure is particularly useful for businesses with complex operations, multiple departments, or legally related entities.
 
@@ -342,7 +344,7 @@ If you build on Embed, declare your integration type once; the CLI then sends th
    straddle use-account --clear       # unset it
    ```
 
-3. Override per call with `--account acct_...` on any command; it beats the sticky value for that one call.
+3. Override the sticky value for one API command with `--account acct_...`. For `mcp stdio`, pass `accountId` to the hosted tool instead.
 
 The CLI applies the header for you per this model:
 
@@ -369,7 +371,7 @@ To check which context a command will use, read `runtime_context` from `straddle
 
 ## Agent Mode
 
-Add `--agent` to any command. See [Output Formats](README.md#output-formats) for its defaults and explicit override rules.
+Add `--agent` to CLI commands that format output. `mcp stdio` uses JSON-RPC directly. See [Output Formats](README.md#output-formats) for defaults and explicit override rules.
 
 `--agent` selects JSON, compact output, no color, and no interactive input. It does not imply `--yes`. Before a production write, review the resolved target and request with `--dry-run --agent`; when authorized to execute it, pass `--yes` explicitly. Without that flag, agent-mode production writes exit 2 before sending a request. Sandbox and loopback writes do not need production consent. See [production-write confirmation](docs/production-write-confirmation.md) for the rule and compatibility changes.
 

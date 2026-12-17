@@ -18,8 +18,10 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/straddle-build/straddle-cli/internal/client"
 	"github.com/straddle-build/straddle-cli/internal/cliutil"
 	"github.com/straddle-build/straddle-cli/internal/config"
@@ -67,14 +69,26 @@ JSON-RPC messages over HTTPS POST, and exits cleanly when stdin closes.
 
 Sandbox is the default environment. Pass --env production (or set
 STRADDLE_ENVIRONMENT=production) to target Production in masked read-only mode
-using the saved [environments.production] slot.`,
-		Example: `  straddle mcp stdio
+using the saved [environments.production] slot.
+
+Only --env and --config apply. Requests are live. For tools that accept
+accountId, pass it in the tool arguments.`,
+		Example: `  straddle mcp stdio --env sandbox
   straddle mcp stdio --env production`,
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		// Override root PersistentPreRunE so profiles, --deliver, and account
 		// resolution never run or emit non-JSON-RPC output to stdout.
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			var unsupported string
+			cmd.Flags().Visit(func(flag *pflag.Flag) {
+				if flag.Name != "config" && flag.Name != "env" && flag.Name != "help" && unsupported == "" {
+					unsupported = flag.Name
+				}
+			})
+			if unsupported != "" {
+				return usageErr(fmt.Errorf("--%s is not supported by 'straddle mcp stdio'; requests are live and only --env and --config apply", unsupported))
+			}
 			if cmd.Flags().Changed("env") || flags.environment != "" {
 				env, err := config.ValidateEnvironment(flags.environment)
 				if err != nil {
@@ -134,33 +148,19 @@ func runMCPStdio(cmd *cobra.Command, flags *rootFlags) error {
 	return fwd.run(ctx, cmd.InOrStdin())
 }
 
-// resolveMCPSavedKey loads the saved API key for env from config.toml only,
-// never falling back to STRADDLE_API_KEY. Production strictly requires the
-// [environments.production] slot with no legacy fallback.
+// MCP requires an explicit saved slot, even if another CLI command can
+// authenticate with a legacy key or STRADDLE_API_KEY.
 func resolveMCPSavedKey(cfg *config.Config, env string) (string, error) {
+	hint := "straddle auth login --env sandbox"
 	if env == config.EnvProduction {
-		cred, ok := cfg.Environments[config.EnvProduction]
-		key := strings.TrimSpace(cred.APIKey)
-		if !ok || key == "" {
-			return "", authErr(errors.New("no saved production credential; run 'straddle auth set-token --env production --stdin'"))
-		}
-		if err := config.ValidateKeyEnvironment(config.EnvProduction, key); err != nil {
-			claim, _ := config.KeyEnvironment(key)
-			return "", authErr(fmt.Errorf("saved production credential belongs to %s, not production; run 'straddle auth set-token --env production --stdin'", claim))
-		}
-		return key, nil
+		hint = "straddle auth set-token --env production --stdin"
 	}
-
-	key, err := cfg.SavedKeyForEnvironment(config.EnvSandbox)
-	if err != nil {
-		if errors.Is(err, config.ErrEnvironmentMismatch) {
-			return "", authErr(errors.New("saved sandbox credential belongs to production, not sandbox; run 'straddle auth login'"))
-		}
-		return "", authErr(errors.New(redactMCPError(err.Error(), "")))
-	}
-	key = strings.TrimSpace(key)
+	key := strings.TrimSpace(cfg.Environments[env].APIKey)
 	if key == "" {
-		return "", authErr(errors.New("no saved sandbox credential; run 'straddle auth login'"))
+		return "", authErr(fmt.Errorf("no saved %s credential; run '%s'", env, hint))
+	}
+	if claim, ok := config.KeyEnvironment(key); ok && claim != env {
+		return "", authErr(fmt.Errorf("saved %s credential belongs to %s, not %s; run '%s'", env, claim, env, hint))
 	}
 	return key, nil
 }
@@ -183,8 +183,9 @@ type mcpForwarder struct {
 	env       string
 	userAgent string
 
-	out *syncWriter
-	err *syncWriter
+	out    *syncWriter
+	err    *syncWriter
+	cancel context.CancelCauseFunc
 
 	headerMu        sync.RWMutex
 	protocolVersion string
@@ -198,12 +199,17 @@ type mcpStdinLine struct {
 }
 
 type mcpRPCEnvelope struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Result  json.RawMessage `json:"result"`
+	Error   json.RawMessage `json:"error"`
 }
 
-func (f *mcpForwarder) run(ctx context.Context, in io.Reader) error {
+func (f *mcpForwarder) run(ctx context.Context, in io.Reader) (err error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	f.cancel = cancel
+	defer cancel(nil)
 	linesCh := make(chan mcpStdinLine)
 	go func() {
 		defer close(linesCh)
@@ -232,7 +238,12 @@ func (f *mcpForwarder) run(ctx context.Context, in io.Reader) error {
 
 	sem := make(chan struct{}, mcpMaxConcurrency)
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	defer func() {
+		wg.Wait()
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) && !errors.Is(cause, context.DeadlineExceeded) {
+			err = cause
+		}
+	}()
 
 	for {
 		select {
@@ -246,8 +257,7 @@ func (f *mcpForwarder) run(ctx context.Context, in io.Reader) error {
 				if ctx.Err() != nil {
 					return nil
 				}
-				f.writeStderrLine(fmt.Sprintf("stdin read error: %s", redactMCPError(msg.err.Error(), f.apiKey)))
-				return msg.err
+				return fmt.Errorf("stdin read error: %s", redactMCPError(msg.err.Error(), f.apiKey))
 			}
 			if !msg.oversized && len(bytes.TrimSpace(msg.line)) == 0 {
 				continue
@@ -327,8 +337,19 @@ func (f *mcpForwarder) handleOversized(prefix []byte) {
 
 func (f *mcpForwarder) forwardLine(ctx context.Context, line []byte) {
 	var env mcpRPCEnvelope
-	_ = json.Unmarshal(line, &env)
-	reqID := normalizeRawID(env.ID)
+	if !utf8.Valid(line) || json.Unmarshal(line, &env) != nil || env.JSONRPC != "2.0" {
+		f.writeSyntheticError(nil, mcpErrInvalidRequest, "expected a UTF-8 JSON-RPC 2.0 object")
+		return
+	}
+	// Client responses to server requests also carry an id but expect no reply.
+	reqID := env.ID
+	if env.Method == "" {
+		if !env.isResponse() {
+			f.writeSyntheticError(reqID, mcpErrInvalidRequest, "invalid JSON-RPC message")
+			return
+		}
+		reqID = nil
+	}
 	isInitialize := env.Method == "initialize"
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.endpoint, bytes.NewReader(line))
@@ -346,18 +367,23 @@ func (f *mcpForwarder) forwardLine(ctx context.Context, line []byte) {
 		f.reportUpstreamFailure(reqID, fmt.Sprintf("Straddle MCP request failed: %s", redactMCPError(err.Error(), f.apiKey)))
 		return
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-	}()
+	// Don't drain an SSE connection after its result. The server may keep
+	// it open indefinitely even though the request has completed.
+	defer resp.Body.Close()
 
-	if sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); isSafeHeaderValue(sid) {
+	if resp.StatusCode == http.StatusNotFound {
 		f.headerMu.Lock()
-		f.sessionID = sid
+		if f.sessionID != "" && f.sessionID == req.Header.Get("Mcp-Session-Id") {
+			f.sessionID = ""
+			f.protocolVersion = ""
+		}
 		f.headerMu.Unlock()
 	}
 
 	if resp.StatusCode == http.StatusAccepted {
+		if len(reqID) > 0 {
+			f.reportUpstreamFailure(reqID, "Straddle MCP server accepted the request without a reply")
+		}
 		return
 	}
 
@@ -368,9 +394,6 @@ func (f *mcpForwarder) forwardLine(ctx context.Context, line []byte) {
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		f.handleSuccessResponse(resp, reqID, isInitialize)
-		if isInitialize {
-			f.recordInitializeRequestVersion(env.Params)
-		}
 		return
 	}
 
@@ -382,8 +405,9 @@ func (f *mcpForwarder) forwardLine(ctx context.Context, line []byte) {
 		f.reportUpstreamFailure(reqID, fmt.Sprintf("Straddle MCP response read failed: %s", redactMCPError(err.Error(), f.apiKey)))
 		return
 	}
-	if !truncated && isJSONRPCResponseObject(body) {
-		f.writeCompactJSON(body, reqID, false)
+	var reply mcpRPCEnvelope
+	if !truncated && utf8.Valid(body) && json.Unmarshal(body, &reply) == nil && reply.isResponse() && len(reply.Error) > 0 {
+		f.writeCompactJSON(body, reqID)
 		return
 	}
 	f.reportUpstreamFailure(reqID, f.statusErrorMessage(resp.StatusCode))
@@ -416,7 +440,7 @@ func (f *mcpForwarder) handleSuccessResponse(resp *http.Response, reqID json.Raw
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 
 	if mediaType == "text/event-stream" {
-		if err := f.forwardSSE(resp.Body, isInitialize); err != nil {
+		if err := f.forwardSSE(resp, reqID, isInitialize); err != nil {
 			f.reportUpstreamFailure(reqID, fmt.Sprintf("Straddle MCP event stream failed: %s", redactMCPError(err.Error(), f.apiKey)))
 		}
 		return
@@ -436,44 +460,47 @@ func (f *mcpForwarder) handleSuccessResponse(resp *http.Response, reqID json.Raw
 		f.reportUpstreamFailure(reqID, fmt.Sprintf("Straddle MCP response exceeded %d bytes", mcpMaxResponseBytes))
 		return
 	}
-	if len(bytes.TrimSpace(body)) == 0 {
+	if len(reqID) == 0 && len(bytes.TrimSpace(body)) == 0 {
 		return
 	}
-	f.writeCompactJSON(body, reqID, isInitialize)
+	f.forwardMessage(body, reqID, resp, isInitialize, false)
 }
 
-func (f *mcpForwarder) forwardSSE(body io.Reader, isInitialize bool) error {
-	br := bufio.NewReader(io.LimitReader(body, mcpMaxResponseBytes))
-	var eventData [][]byte
+func (f *mcpForwarder) forwardSSE(resp *http.Response, reqID json.RawMessage, isInitialize bool) error {
+	limited := &io.LimitedReader{R: resp.Body, N: mcpMaxResponseBytes + 1}
+	br := bufio.NewReader(limited)
+	var eventData bytes.Buffer
 
-	flush := func() {
-		if len(eventData) == 0 {
-			return
-		}
-		joined := bytes.TrimSpace(bytes.Join(eventData, []byte("\n")))
-		eventData = eventData[:0]
-		if len(joined) == 0 {
-			return
-		}
-		f.writeCompactJSON(joined, nil, isInitialize)
+	flush := func() bool {
+		data := bytes.TrimSpace(eventData.Bytes())
+		eventData.Reset()
+		return len(data) > 0 && f.forwardMessage(data, reqID, resp, isInitialize, true)
 	}
 
 	for {
 		raw, err := br.ReadBytes('\n')
+		if limited.N == 0 && br.Buffered() == 0 {
+			return fmt.Errorf("response exceeded %d bytes", mcpMaxResponseBytes)
+		}
 		if len(raw) > 0 {
 			line := bytes.TrimSuffix(raw, []byte("\n"))
 			line = bytes.TrimSuffix(line, []byte("\r"))
 			if len(line) == 0 {
-				flush()
+				if flush() {
+					return nil
+				}
 			} else if bytes.HasPrefix(line, []byte("data:")) {
 				val := bytes.TrimPrefix(line, []byte("data:"))
 				val = bytes.TrimPrefix(val, []byte(" "))
-				eventData = append(eventData, val)
+				eventData.Write(val)
+				eventData.WriteByte('\n')
 			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				flush()
+				if !flush() && len(reqID) > 0 {
+					return errors.New("stream ended before the reply")
+				}
 				return nil
 			}
 			return err
@@ -481,23 +508,41 @@ func (f *mcpForwarder) forwardSSE(body io.Reader, isInitialize bool) error {
 	}
 }
 
-func (f *mcpForwarder) writeCompactJSON(raw []byte, reqID json.RawMessage, isInitialize bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+// A POST stream may carry progress or server requests before its single
+// response. Stop at the response so a later disconnect can't answer twice.
+func (f *mcpForwarder) forwardMessage(raw []byte, reqID json.RawMessage, resp *http.Response, isInitialize, stream bool) bool {
+	var msg mcpRPCEnvelope
+	if !utf8.Valid(raw) || json.Unmarshal(raw, &msg) != nil || msg.JSONRPC != "2.0" {
+		f.reportUpstreamFailure(reqID, "Straddle MCP server returned invalid JSON-RPC")
+		return true
+	}
+	if stream && msg.Method != "" {
+		f.writeCompactJSON(raw, nil)
+		return false
+	}
+	if !msg.isResponse() {
+		f.reportUpstreamFailure(reqID, "Straddle MCP server returned no JSON-RPC response")
+		return true
+	}
+	if isInitialize && len(msg.Result) > 0 {
+		f.recordInitializeResponse(msg.Result, resp.Header.Get("Mcp-Session-Id"))
+	}
+	f.writeCompactJSON(raw, reqID)
+	return true
+}
+
+func (f *mcpForwarder) writeCompactJSON(raw []byte, reqID json.RawMessage) {
+	if bytes.Contains(raw, []byte(f.apiKey)) {
+		f.reportUpstreamFailure(reqID, "Straddle MCP server returned a credential in the response")
 		return
 	}
 	var compact bytes.Buffer
-	if err := json.Compact(&compact, trimmed); err != nil {
+	if err := json.Compact(&compact, raw); err != nil {
 		f.reportUpstreamFailure(reqID, "Straddle MCP server returned invalid JSON")
 		return
 	}
-	if isInitialize {
-		f.recordInitializeResponseVersion(compact.Bytes())
-	}
 	compact.WriteByte('\n')
-	if _, err := f.out.Write(compact.Bytes()); err != nil {
-		f.writeStderrLine(fmt.Sprintf("stdout write error: %s", redactMCPError(err.Error(), f.apiKey)))
-	}
+	f.writeLine(compact.Bytes())
 }
 
 func (f *mcpForwarder) reportUpstreamFailure(reqID json.RawMessage, msg string) {
@@ -532,8 +577,12 @@ func (f *mcpForwarder) writeSyntheticError(reqID json.RawMessage, code int, msg 
 		return
 	}
 	encoded = append(encoded, '\n')
-	if _, err := f.out.Write(encoded); err != nil {
-		f.writeStderrLine(fmt.Sprintf("stdout write error: %s", redactMCPError(err.Error(), f.apiKey)))
+	f.writeLine(encoded)
+}
+
+func (f *mcpForwarder) writeLine(line []byte) {
+	if _, err := f.out.Write(line); err != nil {
+		f.cancel(fmt.Errorf("stdout write error: %s", redactMCPError(err.Error(), f.apiKey)))
 	}
 }
 
@@ -552,7 +601,7 @@ func (f *mcpForwarder) statusErrorMessage(status int) string {
 		if f.env == config.EnvProduction {
 			return "Straddle Production rejected the saved API key (revoked or wrong environment). Run 'straddle auth set-token --env production --stdin'."
 		}
-		return "Straddle Sandbox rejected the saved API key (revoked or wrong environment). Run 'straddle auth login'."
+		return "Straddle Sandbox rejected the saved API key (revoked or wrong environment). Run 'straddle auth login --env sandbox'."
 	case http.StatusForbidden:
 		return fmt.Sprintf("The saved Straddle %s API key is not allowed to read customers.", envLabel)
 	case http.StatusServiceUnavailable:
@@ -566,36 +615,20 @@ func (f *mcpForwarder) statusErrorMessage(status int) string {
 	}
 }
 
-func (f *mcpForwarder) recordInitializeRequestVersion(params json.RawMessage) {
-	var p struct {
+func (f *mcpForwarder) recordInitializeResponse(result json.RawMessage, sessionID string) {
+	var negotiated struct {
 		ProtocolVersion string `json:"protocolVersion"`
 	}
-	if err := json.Unmarshal(params, &p); err != nil {
+	if json.Unmarshal(result, &negotiated) != nil || !isSafeHeaderValue(negotiated.ProtocolVersion) {
 		return
 	}
-	if ver := strings.TrimSpace(p.ProtocolVersion); isSafeHeaderValue(ver) {
-		f.headerMu.Lock()
-		if f.protocolVersion == "" {
-			f.protocolVersion = ver
-		}
-		f.headerMu.Unlock()
+	if !isSafeHeaderValue(sessionID) {
+		sessionID = ""
 	}
-}
-
-func (f *mcpForwarder) recordInitializeResponseVersion(respBody []byte) {
-	var r struct {
-		Result struct {
-			ProtocolVersion string `json:"protocolVersion"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal(respBody, &r); err != nil {
-		return
-	}
-	if ver := strings.TrimSpace(r.Result.ProtocolVersion); isSafeHeaderValue(ver) {
-		f.headerMu.Lock()
-		f.protocolVersion = ver
-		f.headerMu.Unlock()
-	}
+	f.headerMu.Lock()
+	f.protocolVersion = negotiated.ProtocolVersion
+	f.sessionID = sessionID
+	f.headerMu.Unlock()
 }
 
 func readBoundedBody(r io.Reader, maxBytes int64) (body []byte, truncated bool, err error) {
@@ -609,28 +642,14 @@ func readBoundedBody(r io.Reader, maxBytes int64) (body []byte, truncated bool, 
 	return data, false, nil
 }
 
-func isJSONRPCResponseObject(body []byte) bool {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+func (msg mcpRPCEnvelope) isResponse() bool {
+	if msg.JSONRPC != "2.0" || msg.Method != "" || len(msg.ID) == 0 {
 		return false
 	}
-	var obj struct {
-		JSONRPC string          `json:"jsonrpc"`
-		Result  json.RawMessage `json:"result"`
-		Error   json.RawMessage `json:"error"`
+	if len(msg.Error) != 0 {
+		return len(msg.Result) == 0 && msg.Error[0] == '{'
 	}
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		return false
-	}
-	return obj.JSONRPC == "2.0" && (len(obj.Result) > 0 || len(obj.Error) > 0)
-}
-
-func normalizeRawID(raw json.RawMessage) json.RawMessage {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil
-	}
-	return trimmed
+	return len(msg.Result) != 0
 }
 
 // extractJSONRPCIDFromPrefix recovers a top-level JSON-RPC "id" from an
@@ -661,11 +680,12 @@ func extractJSONRPCIDFromPrefix(prefix []byte) (json.RawMessage, bool) {
 			if err := dec.Decode(&rawID); err != nil {
 				return nil, false
 			}
-			id := normalizeRawID(rawID)
-			if len(id) == 0 {
+			// A numeric id at the cut could be only the first digits of
+			// another request's id. Don't answer the wrong request.
+			if dec.InputOffset() == int64(len(prefix)) && rawID[0] != '"' {
 				return nil, false
 			}
-			return id, true
+			return rawID, true
 		}
 		var discard json.RawMessage
 		if err := dec.Decode(&discard); err != nil {

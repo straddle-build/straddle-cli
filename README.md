@@ -207,7 +207,7 @@ A live production write asks a terminal user to type `yes`. Scripts and agents m
 Connect MCP-compatible coding agents to Straddle's hosted MCP server (`https://mcp.straddle.com/mcp`) using your saved CLI credentials without putting an API key in agent environment variables or client config files:
 
 ```sh
-straddle mcp stdio                   # Sandbox (default)
+straddle mcp stdio --env sandbox     # Sandbox, even if STRADDLE_ENVIRONMENT is set
 straddle mcp stdio --env production  # Production (masked read-only)
 ```
 

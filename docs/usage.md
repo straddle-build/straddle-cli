@@ -286,20 +286,22 @@ Use the current command help for request fields. The following input rules apply
 `straddle mcp stdio` forwards newline-delimited MCP JSON-RPC messages over standard input and output to `https://mcp.straddle.com/mcp` using the credential saved in `config.toml`. It opens no listening TCP sockets, ignores `STRADDLE_API_KEY`, refuses HTTP redirects so credentials never leave the pinned origin, and exits cleanly when stdin closes.
 
 ```sh
-straddle mcp stdio                   # Sandbox (reads [environments.sandbox])
+straddle mcp stdio --env sandbox     # Sandbox (reads [environments.sandbox])
 straddle mcp stdio --env production  # Production masked read-only (reads [environments.production])
 ```
 
-Sandbox is the default environment. Pass `--env production` (or set `STRADDLE_ENVIRONMENT=production`) to target Production in masked read-only mode. When the selected slot is missing or holds a key for the other environment, the command prints one redacted error line to stderr and exits with code `4` before reading stdin.
+Without `--env`, the command uses `STRADDLE_ENVIRONMENT` or defaults to Sandbox. It reads only `api_key` from the selected environment's section, never a top-level credential. If the key is missing or its environment claim names the other environment, the command prints one error line to stderr and exits `4` before reading stdin. The hosted server verifies keys without a readable claim.
 
-Configure an MCP client (such as Claude Code, Codex, Cursor, OpenCode, or OMP) to launch the forwarder directly without embedding a secret in the client config:
+Tool requests are live. The forwarder accepts only `--env` and `--config`. Other CLI options, including `--dry-run`, `--account`, and `--profile`, exit `2` before the command sends a request. To select an account, pass `accountId` to a tool that accepts it.
+
+For clients that use `mcpServers` JSON, such as Claude Code and Cursor, configure the client to launch the forwarder without an API key:
 
 ```json
 {
   "mcpServers": {
     "straddle": {
       "command": "straddle",
-      "args": ["mcp", "stdio"]
+      "args": ["mcp", "stdio", "--env", "sandbox"]
     }
   }
 }
