@@ -461,27 +461,11 @@ func loopbackClient(timeout time.Duration) *http.Client {
 
 // send POSTs one event payload; any answer other than 2xx is a failure.
 func (f *eventForwarder) send(ctx context.Context, m polledMessage) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.url, bytes.NewReader(m.payload))
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", client.UserAgent(Version(), "events"))
 	id := m.id
 	if id == "" {
 		id = "msg_offset_" + strconv.FormatInt(m.offset, 10)
 	}
-	webhookFormats[0].sign(req.Header, f.key, id, m.payload, false)
-	resp, err := f.http.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return resp.StatusCode, nil
+	return postSignedWebhook(ctx, f.http, f.url, f.key, id, "events", m.payload)
 }
 
 // tailedEvent is one NDJSON output line. Field order is the contract.

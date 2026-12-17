@@ -93,6 +93,17 @@ These capabilities aren't available in any other tool for this API.
   straddle sandbox outcomes --json
   ```
 
+- **`webhook listen`** — Watch new Sandbox webhook events as they happen, or forward them to a local webhook handler with signed requests.
+
+  _Use to see which events a Sandbox action produces, or to test a local webhook handler with them, without deploying a public receiver._
+
+  ```bash
+  straddle webhook listen --agent
+  straddle webhook listen 3001/api/webhooks/straddle --write-env .env --agent
+  ```
+
+  With no argument, each event prints one NDJSON line of metadata and no payload. The stream also emits `{"type":"ready"}`, `{"type":"gap"}`, and `{"type":"reconnected"}` records; filter on `"type":"event"` for webhook events. With a loopback target (`3001`, `3001/path`, `localhost:3001/path`, or a full `http://` or `https://` loopback URL), the CLI also POSTs each raw payload to the handler, signed with `STRADDLE_WEBHOOK_SECRET`. `--write-env <path>` saves that secret to an env file (generating one when none is set), reuses an existing valid secret on later runs, and replaces an existing secret only with `--force`. Otherwise the secret comes from the environment, or stdin with `--secret-stdin`. Preview with `--dry-run`. Confirm the target, file, and full key scope before starting, and wait for both the stream and the app before triggering events. The listener doesn't register an endpoint or replay missed events.
+
 - **`events tail`** — Print notifications (webhook events) from your polling endpoint in order as they arrive, commit only what was shown, and optionally forward each event to a local handler.
 
   _Use to confirm a charge or payout changed state (created, paid, returned) from the terminal, or to test a local webhook handler, without deploying a public receiver._

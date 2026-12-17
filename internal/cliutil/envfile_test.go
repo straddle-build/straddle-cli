@@ -198,3 +198,25 @@ func TestWriteEnvSecretsIdempotentAndAtomicPreCheck(t *testing.T) {
 		}
 	})
 }
+
+func TestReadEnvSecretRejectsDuplicateAssignmentsIncludingEmpty(t *testing.T) {
+	secret := GenerateWebhookSecret()
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{name: "value then empty", content: "STRADDLE_WEBHOOK_SECRET=" + secret + "\nSTRADDLE_WEBHOOK_SECRET=\n"},
+		{name: "empty then value", content: "STRADDLE_WEBHOOK_SECRET=\nSTRADDLE_WEBHOOK_SECRET=" + secret + "\n"},
+		{name: "two values", content: "STRADDLE_WEBHOOK_SECRET=" + secret + "\nSTRADDLE_WEBHOOK_SECRET=" + GenerateWebhookSecret() + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), ".env")
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := ReadEnvSecret(path, "STRADDLE_WEBHOOK_SECRET"); err == nil {
+				t.Fatalf("expected duplicate error for %q", tc.content)
+			}
+		})
+	}
+}

@@ -196,7 +196,7 @@ func WriteEnvSecrets(path string, pairs []EnvPair, force, dryRun bool, forbidBro
 }
 
 func applyEnvPair(contents, key, value string, force bool) (string, bool, error) {
-	assignment := regexp.MustCompile(`^([ \t]*(?:export[ \t]+)?` + key + `[ \t]*=)([ \t]*)(.*?)((?:[ \t]+#[^\r\n]*|[ \t]*)\r?\n?)$`)
+	assignment := envAssignmentRegexp(key)
 	var out strings.Builder
 	found := false
 	changed := false
@@ -256,4 +256,58 @@ func readEnvFile(f *os.File, original os.FileInfo) (string, error) {
 		return "", errors.New("env file exceeds 1 MiB")
 	}
 	return string(data), nil
+}
+
+// ReadEnvSecret reads one variable from a regular env file without creating or
+// modifying it. Returns ("", false, nil) if the file does not exist or leaves
+// key unset or empty.
+func ReadEnvSecret(path, key string) (string, bool, error) {
+	if !envName.MatchString(key) {
+		return "", false, errors.New("invalid environment variable name")
+	}
+	original, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if !original.Mode().IsRegular() {
+		return "", false, errors.New("env file must be a regular file, not a symlink or device")
+	}
+	f, err := openEnvFile(path)
+	if err != nil {
+		return "", false, err
+	}
+	contents, err := readEnvFile(f, original)
+	_ = f.Close()
+	if err != nil {
+		return "", false, err
+	}
+
+	assignment := envAssignmentRegexp(key)
+	var value string
+	matches := 0
+	found := false
+	for line := range strings.SplitAfterSeq(contents, "\n") {
+		parts := assignment.FindStringSubmatch(line)
+		if parts == nil {
+			continue
+		}
+		matches++
+		if matches > 1 {
+			return "", false, errors.New("env file contains duplicate assignments for " + key)
+		}
+		current := parts[3]
+		if strings.HasPrefix(current, "#") || current == "" || current == `""` || current == `''` {
+			continue
+		}
+		value = unquoteEnvValue(current)
+		found = true
+	}
+	return value, found, nil
+}
+
+func envAssignmentRegexp(key string) *regexp.Regexp {
+	return regexp.MustCompile(`^([ \t]*(?:export[ \t]+)?` + key + `[ \t]*=)([ \t]*)(.*?)((?:[ \t]+#[^\r\n]*|[ \t]*)\r?\n?)$`)
 }
