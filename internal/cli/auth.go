@@ -160,7 +160,7 @@ shell history, or process listings.`,
 				return configErr(err)
 			}
 
-			if err := cfg.SaveTokens("", "", token, "", cfg.TokenExpiry); err != nil {
+			if err := cfg.SaveEnvironmentKey(cfg.Environment(), token); err != nil {
 				return configErr(fmt.Errorf("saving token: %w", err))
 			}
 

@@ -60,3 +60,64 @@ func TestValidIntegrationType(t *testing.T) {
 		}
 	}
 }
+
+func TestContextWorkspaceRoundTripAndForConfig(t *testing.T) {
+	t.Setenv("STRADDLE_PLATFORM_CONFIG", "")
+	t.Setenv("STRADDLE_CONFIG", "")
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	want := Context{
+		IntegrationType: TypeAccount,
+		CurrentAccount:  "acct_123",
+		Workspace: &Workspace{
+			BusinessName:   "Acme Inc",
+			WorkspaceType:  WorkspaceDirect,
+			OrganizationID: "org_1",
+			AccountID:      "acct_123",
+		},
+	}
+	if err := SaveContextForConfig(cfgPath, want); err != nil {
+		t.Fatalf("SaveContextForConfig: %v", err)
+	}
+	got, err := LoadContextForConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadContextForConfig: %v", err)
+	}
+	if got.IntegrationType != want.IntegrationType || got.CurrentAccount != want.CurrentAccount {
+		t.Fatalf("context mismatch: got %+v, want %+v", got, want)
+	}
+	if got.Workspace == nil || *got.Workspace != *want.Workspace {
+		t.Fatalf("workspace mismatch: got %+v, want %+v", got.Workspace, want.Workspace)
+	}
+}
+
+func TestSaveContextRejectsInvalidWorkspaceType(t *testing.T) {
+	t.Setenv("STRADDLE_PLATFORM_CONFIG", filepath.Join(t.TempDir(), "platform.toml"))
+	err := SaveContext(Context{
+		Workspace: &Workspace{WorkspaceType: "standard"},
+	})
+	if err == nil {
+		t.Fatal("SaveContext should reject invalid workspace_type")
+	}
+}
+
+func TestIntegrationTypeForWorkspace(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{WorkspaceDirect, TypeAccount, true},
+		{WorkspaceSaaS, TypeSaaS, true},
+		{WorkspaceMarketplace, TypeMarketplace, true},
+		{"standard", "", false},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		got, ok := IntegrationTypeForWorkspace(tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("IntegrationTypeForWorkspace(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
