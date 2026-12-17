@@ -516,6 +516,28 @@ func readWebhookSecretStdin(stdin io.Reader) (string, error) {
 	return string(data), nil
 }
 
+// postSignedWebhook POSTs one raw event payload signed with Standard Webhooks
+// headers; any non-2xx response is returned as an error.
+func postSignedWebhook(ctx context.Context, httpClient *http.Client, targetURL string, key []byte, webhookID, product string, body []byte) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", client.UserAgent(Version(), product))
+	webhookFormats[0].sign(req.Header, key, webhookID, body, false)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebhookResponseBytes))
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return resp.StatusCode, nil
+}
+
 func (f webhookFormat) sign(header http.Header, key []byte, id string, body []byte, tamper bool) {
 	timestamp := time.Now().Unix()
 	header.Set(f.idHeader, id)

@@ -55,7 +55,7 @@ func WriteEnvSecret(path, key, value string, force bool) error {
 		return err
 	}
 
-	assignment := regexp.MustCompile(`^([ \t]*(?:export[ \t]+)?` + key + `[ \t]*=)([ \t]*)(.*?)((?:[ \t]+#[^\r\n]*|[ \t]*)\r?\n?)$`)
+	assignment := envAssignmentRegexp(key)
 	var out strings.Builder
 	found := false
 	for line := range strings.SplitAfterSeq(contents, "\n") {
@@ -129,4 +129,59 @@ func readEnvFile(f *os.File, original os.FileInfo) (string, error) {
 		return "", errors.New("env file exceeds 1 MiB")
 	}
 	return string(data), nil
+}
+
+// ReadEnvSecret reads one variable from a regular env file without creating or
+// modifying it. Returns ("", false, nil) if the file does not exist or leaves
+// key unset or empty.
+func ReadEnvSecret(path, key string) (string, bool, error) {
+	if !envName.MatchString(key) {
+		return "", false, errors.New("invalid environment variable name")
+	}
+	original, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if !original.Mode().IsRegular() {
+		return "", false, errors.New("env file must be a regular file, not a symlink or device")
+	}
+	f, err := openEnvFile(path)
+	if err != nil {
+		return "", false, err
+	}
+	contents, err := readEnvFile(f, original)
+	_ = f.Close()
+	if err != nil {
+		return "", false, err
+	}
+
+	assignment := envAssignmentRegexp(key)
+	var value string
+	found := false
+	for line := range strings.SplitAfterSeq(contents, "\n") {
+		parts := assignment.FindStringSubmatch(line)
+		if parts == nil {
+			continue
+		}
+		current := parts[3]
+		if strings.HasPrefix(current, "#") || current == "" || current == `""` || current == `''` {
+			continue
+		}
+		if found {
+			return "", false, errors.New("env file contains duplicate assignments for " + key)
+		}
+		if len(current) >= 2 && ((current[0] == '"' && current[len(current)-1] == '"') || (current[0] == '\'' && current[len(current)-1] == '\'')) {
+			current = current[1 : len(current)-1]
+		}
+		value = current
+		found = true
+	}
+	return value, found, nil
+}
+
+func envAssignmentRegexp(key string) *regexp.Regexp {
+	return regexp.MustCompile(`^([ \t]*(?:export[ \t]+)?` + key + `[ \t]*=)([ \t]*)(.*?)((?:[ \t]+#[^\r\n]*|[ \t]*)\r?\n?)$`)
 }

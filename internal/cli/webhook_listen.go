@@ -26,6 +26,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/straddle-build/straddle-cli/internal/client"
+	"github.com/straddle-build/straddle-cli/internal/cliutil"
 	"github.com/straddle-build/straddle-cli/internal/config"
 	"github.com/straddle-build/straddle-cli/internal/store"
 	"github.com/straddle-build/straddle-cli/internal/straddleacct"
@@ -62,6 +63,7 @@ type webhookForwarder struct {
 	http       *http.Client
 	key        []byte
 	rawSecret  string
+	reusedEnv  bool
 	secretOpts webhookSecretOptions
 }
 
@@ -171,8 +173,7 @@ func runWebhookListenCmd(cmd *cobra.Command, flags *rootFlags, args []string, se
 	}
 
 	if forward != nil {
-		forward.rawSecret, forward.key, err = forward.secretOpts.prepare(cmd.InOrStdin())
-		if err != nil {
+		if err := forward.prepareSecret(cmd.InOrStdin()); err != nil {
 			return err
 		}
 	}
@@ -441,9 +442,11 @@ func (l *webhookListener) run(ctx context.Context) error {
 
 	var localListening bool
 	if f := l.forward; f != nil {
-		if err := f.secretOpts.writeEnvFile(f.rawSecret); err != nil {
-			_ = conn.CloseNow()
-			return err
+		if !f.reusedEnv {
+			if err := f.secretOpts.writeEnvFile(f.rawSecret); err != nil {
+				_ = conn.CloseNow()
+				return err
+			}
 		}
 		f.rawSecret = ""
 		localListening = f.listening(ctx)
@@ -675,24 +678,33 @@ func (l *webhookListener) deliverOne(ctx context.Context, ev webhookListenEvent)
 	}
 }
 
+func (f *webhookForwarder) prepareSecret(stdin io.Reader) error {
+	o := f.secretOpts
+	if o.writeEnv != "" && !o.fromStdin && !o.force && strings.TrimSpace(os.Getenv(webhookSecretEnv)) == "" {
+		saved, ok, err := cliutil.ReadEnvSecret(o.writeEnv, webhookSecretEnv)
+		if err != nil {
+			return configErr(fmt.Errorf("--write-env: %w", err))
+		}
+		if ok {
+			key, err := parseWebhookSecret(saved)
+			if err != nil {
+				return configErr(fmt.Errorf("the signing secret in %s %w (fix it or pass --force to replace it)", o.writeEnv, err))
+			}
+			f.key = key
+			f.reusedEnv = true
+			return nil
+		}
+	}
+	raw, key, err := o.prepare(stdin)
+	if err != nil {
+		return err
+	}
+	f.rawSecret, f.key = raw, key
+	return nil
+}
+
 func (f *webhookForwarder) post(ctx context.Context, id string, body []byte) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.target.postURL, bytes.NewReader(body))
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", client.UserAgent(Version(), "webhook-listen"))
-	webhookFormats[0].sign(req.Header, f.key, id, body, false)
-	resp, err := f.http.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWebhookResponseBytes))
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return resp.StatusCode, nil
+	return postSignedWebhook(ctx, f.http, f.target.postURL, f.key, id, "webhook-listen", body)
 }
 
 func safeLocalFailureReason(status int, err error) string {
@@ -746,13 +758,21 @@ func (l *webhookListener) emitReady(scope string, localListening bool) error {
 			}
 			rec["local_target"] = map[string]any{"origin": f.target.origin, "host": f.target.hostPort, "status": localStatus}
 			if f.secretOpts.writeEnv != "" {
-				rec["env_file"] = map[string]any{"path": f.secretOpts.writeEnv, "action": "saved", "restart_required": true}
+				action, restart := "saved", true
+				if f.reusedEnv {
+					action, restart = "reused", false
+				}
+				rec["env_file"] = map[string]any{"path": f.secretOpts.writeEnv, "action": action, "restart_required": restart}
 			}
 		}
 		return l.enc.Encode(rec)
 	}
 	if f != nil && f.secretOpts.writeEnv != "" {
-		fmt.Fprintf(l.warn, "Saved %s to %s. Start or restart your app if it needs to load the new secret.\n", webhookSecretEnv, f.secretOpts.writeEnv)
+		if f.reusedEnv {
+			fmt.Fprintf(l.warn, "Reusing %s from %s.\n", webhookSecretEnv, f.secretOpts.writeEnv)
+		} else {
+			fmt.Fprintf(l.warn, "Saved %s to %s. Start or restart your app if it needs to load the new secret.\n", webhookSecretEnv, f.secretOpts.writeEnv)
+		}
 	}
 	fmt.Fprintf(l.warn, "Stream ready: scope=%s (Sandbox live; no replay). Ctrl+C to stop.\n", scope)
 	switch {
@@ -849,8 +869,13 @@ func printWebhookListenDryRun(cmd *cobra.Command, asJSON bool, streamURL string,
 		fmt.Fprintf(warn, "POST %s (signed Standard Webhooks, raw payload bytes preserved)\n", forward.target.origin)
 		plan["local_origin"] = forward.target.origin
 		if forward.secretOpts.writeEnv != "" {
-			fmt.Fprintf(warn, "ENV %s (saved)\n", forward.secretOpts.writeEnv)
-			plan["env_file"] = map[string]any{"path": forward.secretOpts.writeEnv, "action": "saved", "restart_required": true}
+			if forward.reusedEnv {
+				fmt.Fprintf(warn, "ENV %s (would reuse)\n", forward.secretOpts.writeEnv)
+				plan["env_file"] = map[string]any{"path": forward.secretOpts.writeEnv, "action": "would_reuse", "restart_required": false}
+			} else {
+				fmt.Fprintf(warn, "ENV %s (would save)\n", forward.secretOpts.writeEnv)
+				plan["env_file"] = map[string]any{"path": forward.secretOpts.writeEnv, "action": "would_save", "restart_required": true}
+			}
 		}
 	}
 	fmt.Fprintf(warn, "\n(dry run - no request sent)\n")

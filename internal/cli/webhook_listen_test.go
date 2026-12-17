@@ -154,8 +154,17 @@ func TestWebhookListenRawPayloadSigningAndWriteEnv(t *testing.T) {
 	var received []receivedWebhook
 	var runCancel context.CancelFunc
 	var expectedCount int
+	wantPath, wantQuery := "/api/webhooks/secret-path", "tok=hidden"
 
 	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		expPath, expQuery := wantPath, wantQuery
+		mu.Unlock()
+		if r.URL.Path != expPath || r.URL.RawQuery != expQuery {
+			t.Errorf("forwarded to %s?%s, want %s?%s", r.URL.Path, r.URL.RawQuery, expPath, expQuery)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -288,17 +297,7 @@ func TestWebhookListenRawPayloadSigningAndWriteEnv(t *testing.T) {
 		t.Fatalf(".env unexpected: %q (%v)", env1, err)
 	}
 
-	if _, _, err := runWebhookListenCmdForTest(
-		t, context.Background(), wssURLFor(streamSrv), tlsConfigForServer(t, streamSrv),
-		strings.TrimPrefix(localSrv.URL, "http://")+"/api/webhooks/straddle",
-		"--write-env", envPath,
-	); ExitCode(err) != 10 {
-		t.Fatalf("second --write-env without --force: exit=%d (%v), want 10", ExitCode(err), err)
-	}
-	if envAfterReject, err := os.ReadFile(envPath); err != nil || !bytes.Equal(env1, envAfterReject) {
-		t.Fatal("rejected --write-env modified existing .env")
-	}
-
+	// Run 2: rerunning --write-env without --force reuses the saved secret without rewriting .env.
 	scopeToSend.Store("platform")
 	framesToSend.Store([]string{accountlessZeroUUIDFrame})
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
@@ -307,23 +306,50 @@ func TestWebhookListenRawPayloadSigningAndWriteEnv(t *testing.T) {
 	received = nil
 	expectedCount = 1
 	runCancel = cancel2
+	wantPath, wantQuery = "/api/webhooks/straddle", ""
 	mu.Unlock()
 
 	stdout2, stderr2, err := runWebhookListenCmdForTest(
 		t, ctx2, wssURLFor(streamSrv), tlsConfigForServer(t, streamSrv),
 		strings.TrimPrefix(localSrv.URL, "http://")+"/api/webhooks/straddle",
+		"--write-env", envPath,
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("run 2 (reuse): %v\nstdout:\n%s\nstderr:\n%s", err, stdout2, stderr2)
+	}
+	if envAfterReuse, err := os.ReadFile(envPath); err != nil || !bytes.Equal(env1, envAfterReuse) {
+		t.Fatal("reuse --write-env modified existing .env")
+	}
+	if !strings.Contains(stdout2, `"scope":"platform"`) || !strings.Contains(stdout2, `"action":"reused"`) ||
+		!strings.Contains(stdout2, `"restart_required":false`) ||
+		strings.Contains(stdout2+stderr2, "private-pii@example.com") || strings.Contains(stdout2, zeroUUID) {
+		t.Fatalf("run 2 output unexpected:\n%s\n%s", stdout2, stderr2)
+	}
+
+	// Run 3: --force rotates the secret in .env and signs deliveries with the new value.
+	ctx3, cancel3 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel3()
+	mu.Lock()
+	received = nil
+	expectedCount = 1
+	runCancel = cancel3
+	mu.Unlock()
+
+	stdout3, stderr3, err := runWebhookListenCmdForTest(
+		t, ctx3, wssURLFor(streamSrv), tlsConfigForServer(t, streamSrv),
+		strings.TrimPrefix(localSrv.URL, "http://")+"/api/webhooks/straddle",
 		"--write-env", envPath, "--force",
 		"--json",
 	)
 	if err != nil {
-		t.Fatalf("run 2 (--force): %v\nstdout:\n%s\nstderr:\n%s", err, stdout2, stderr2)
+		t.Fatalf("run 3 (--force): %v\nstdout:\n%s\nstderr:\n%s", err, stdout3, stderr3)
 	}
-	if env2, err := os.ReadFile(envPath); err != nil || bytes.Equal(env1, env2) || !strings.Contains(string(env2), webhookSecretEnv+"=whsec_") {
-		t.Fatalf("run 2 with --force did not rotate .env: %q (%v)", env2, err)
+	if env3, err := os.ReadFile(envPath); err != nil || bytes.Equal(env1, env3) || !strings.Contains(string(env3), webhookSecretEnv+"=whsec_") {
+		t.Fatalf("run 3 with --force did not rotate .env: %q (%v)", env3, err)
 	}
-	if !strings.Contains(stdout2, `"scope":"platform"`) || !strings.Contains(stdout2, `"action":"saved"`) ||
-		strings.Contains(stdout2+stderr2, "private-pii@example.com") || strings.Contains(stdout2, zeroUUID) {
-		t.Fatalf("run 2 output unexpected:\n%s\n%s", stdout2, stderr2)
+	if !strings.Contains(stdout3, `"action":"saved"`) || !strings.Contains(stdout3, `"restart_required":true`) {
+		t.Fatalf("run 3 output unexpected:\n%s\n%s", stdout3, stderr3)
 	}
 	mu.Lock()
 	got2 := append([]receivedWebhook(nil), received...)
@@ -588,6 +614,20 @@ func TestWebhookListenDryRunOmitsPathQueryAndMakesNoCalls(t *testing.T) {
 	}
 	if plan["stream_url"] != webhookListenURL || plan["local_origin"] != "http://localhost:3001" {
 		t.Fatalf("unexpected dry run plan: %v", plan)
+	}
+	envPlan, _ := plan["env_file"].(map[string]any)
+	if envPlan["action"] != "would_save" || envPlan["restart_required"] != true || !strings.Contains(stderr, "(would save)") {
+		t.Fatalf("dry run env_file plan = %v, stderr = %s", envPlan, stderr)
+	}
+	if err := os.WriteFile(envPath, []byte(webhookSecretEnv+"="+webhookTestSecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reuseOut, reuseErr, err := runWebhookListenCmdForTest(t, context.Background(), "", nil, "3001/hook", "--write-env", envPath, "--dry-run", "--agent")
+	if err != nil {
+		t.Fatalf("reuse dry run: %v\nstderr:\n%s", err, reuseErr)
+	}
+	if !strings.Contains(reuseOut, `"action":"would_reuse"`) || !strings.Contains(reuseOut, `"restart_required":false`) || !strings.Contains(reuseErr, "(would reuse)") {
+		t.Fatalf("reuse dry run unexpected:\n%s\n%s", reuseOut, reuseErr)
 	}
 	for _, forbidden := range []string{listenTestToken, "/secret/path", "appsk_secret"} {
 		if strings.Contains(stdout+stderr, forbidden) {
@@ -1032,6 +1072,45 @@ func TestWebhookListenReconnectRetriesPingAndSlowConsumer(t *testing.T) {
 		}
 		if strings.Contains(out.String()+warn.String(), "private-overload-reason") {
 			t.Fatal("reconnect output leaked server close reason")
+		}
+	})
+
+	t.Run("reconnect fails on changed X-Straddle-Scope without forwarding", func(t *testing.T) {
+		var delivered atomic.Int32
+		localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			delivered.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer localSrv.Close()
+
+		var dials atomic.Int32
+		scopeSrv := newTestWSSServer(t, func(w http.ResponseWriter, r *http.Request) {
+			n := dials.Add(1)
+			scope := "account"
+			if n > 1 {
+				scope = "platform"
+			}
+			w.Header().Set("X-Straddle-Scope", scope)
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			readCtx := conn.CloseRead(r.Context())
+			if n == 1 {
+				_ = conn.Close(websocket.StatusGoingAway, "")
+				return
+			}
+			_ = conn.Write(readCtx, websocket.MessageText, []byte(frame))
+			<-readCtx.Done()
+		})
+
+		l, _, _ := makeListener(t, scopeSrv, localSrv.URL+"/hook", time.Second, 4)
+		if err := l.run(context.Background()); ExitCode(err) != 4 {
+			t.Fatalf("scope change: exit=%d (%v), want 4", ExitCode(err), err)
+		}
+		if delivered.Load() != 0 {
+			t.Fatalf("forwarded %d events after scope change, want 0", delivered.Load())
 		}
 	})
 

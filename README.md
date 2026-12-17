@@ -157,7 +157,7 @@ straddle webhook listen 3001/api/webhooks/straddle --write-env .env
 
 The target must be on `localhost`, `127.0.0.1`, or `::1`. Write it as a port (`3001`), a port and path, a host and port (`localhost:3001/webhooks`), or a full `http://` or `https://` URL.
 
-The CLI signs each request with `STRADDLE_WEBHOOK_SECRET`. `--write-env` saves that secret to an env file (generating one if none is configured) and refuses to replace an existing secret without `--force`. Start or restart your app after saving a new secret. Without `--write-env`, the CLI reads the secret from the environment, or from standard input with `--secret-stdin`. It never prints the secret.
+The CLI signs each request with `STRADDLE_WEBHOOK_SECRET`. `--write-env` saves that secret to an env file (generating one if none is configured), reuses an existing valid secret on later runs, and replaces an existing secret only with `--force`. Start or restart your app after saving a new secret. Without `--write-env`, the CLI reads the secret from the environment, or from standard input with `--secret-stdin`. It never prints the secret.
 
 The stream carries new events within the key's scope, including events for other accounts on a platform key. It doesn't register a hosted endpoint or replay missed events. Press Ctrl+C to stop.
 
