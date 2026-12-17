@@ -457,37 +457,63 @@ func (o *webhookSecretOptions) addFlags(cmd *cobra.Command) {
 	cmd.Flags().BoolVar(&o.force, "force", false, "Replace an existing signing secret in --write-env")
 }
 
-func (o webhookSecretOptions) resolve(stdin io.Reader, dryRun bool) ([]byte, error) {
+func (o webhookSecretOptions) prepare(stdin io.Reader) (string, []byte, error) {
 	if o.force && o.writeEnv == "" {
-		return nil, usageErr(errors.New("--force requires --write-env"))
+		return "", nil, usageErr(errors.New("--force requires --write-env"))
 	}
 	const hint = "\nhint: copy the signing secret shown with your webhook endpoint in the Straddle dashboard, then export " + webhookSecretEnv + "=<secret> or pipe it to --secret-stdin"
 	raw, source := os.Getenv(webhookSecretEnv), webhookSecretEnv
 	if o.fromStdin {
-		data, err := io.ReadAll(io.LimitReader(stdin, maxWebhookSecretBytes+1))
+		data, err := readWebhookSecretStdin(stdin)
 		if err != nil {
-			return nil, configErr(fmt.Errorf("reading the signing secret from stdin: %w", err))
+			return "", nil, err
 		}
-		if len(data) > maxWebhookSecretBytes {
-			return nil, configErr(fmt.Errorf("the signing secret from stdin exceeds %d bytes", maxWebhookSecretBytes))
-		}
-		raw, source = string(data), "stdin"
+		raw, source = data, "stdin"
 	} else if strings.TrimSpace(raw) == "" {
 		if o.writeEnv == "" {
-			return nil, configErr(errors.New("no webhook signing secret configured" + hint + ", or generate one with --write-env <path>"))
+			return "", nil, configErr(errors.New("no webhook signing secret configured" + hint + ", or generate one with --write-env <path>"))
 		}
 		raw = cliutil.GenerateWebhookSecret()
 	}
 	key, err := parseWebhookSecret(raw)
 	if err != nil {
-		return nil, configErr(fmt.Errorf("the signing secret from %s %w%s", source, err, hint))
+		return "", nil, configErr(fmt.Errorf("the signing secret from %s %w%s", source, err, hint))
 	}
-	if o.writeEnv != "" && !dryRun {
-		if err := cliutil.WriteEnvSecret(o.writeEnv, webhookSecretEnv, strings.TrimSpace(raw), o.force); err != nil {
-			return nil, configErr(fmt.Errorf("--write-env: %w", err))
+	return strings.TrimSpace(raw), key, nil
+}
+
+func (o webhookSecretOptions) writeEnvFile(raw string) error {
+	if o.writeEnv == "" {
+		return nil
+	}
+	if err := cliutil.WriteEnvSecret(o.writeEnv, webhookSecretEnv, raw, o.force); err != nil {
+		return configErr(fmt.Errorf("--write-env: %w", err))
+	}
+	return nil
+}
+
+func (o webhookSecretOptions) resolve(stdin io.Reader, dryRun bool) ([]byte, error) {
+	raw, key, err := o.prepare(stdin)
+	if err != nil {
+		return nil, err
+	}
+	if !dryRun {
+		if err := o.writeEnvFile(raw); err != nil {
+			return nil, err
 		}
 	}
 	return key, nil
+}
+
+func readWebhookSecretStdin(stdin io.Reader) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(stdin, maxWebhookSecretBytes+1))
+	if err != nil {
+		return "", configErr(fmt.Errorf("reading the signing secret from stdin: %w", err))
+	}
+	if len(data) > maxWebhookSecretBytes {
+		return "", configErr(fmt.Errorf("the signing secret from stdin exceeds %d bytes", maxWebhookSecretBytes))
+	}
+	return string(data), nil
 }
 
 func (f webhookFormat) sign(header http.Header, key []byte, id string, body []byte, tamper bool) {
@@ -578,6 +604,7 @@ func newWebhookCmd(flags *rootFlags) *cobra.Command {
 		RunE:  parentNoSubcommandRunE(flags),
 	}
 	cmd.AddCommand(newWebhookFireCmd(flags))
+	cmd.AddCommand(newWebhookListenCmd(flags))
 	return cmd
 }
 

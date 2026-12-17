@@ -970,6 +970,11 @@ command straddle webhook fire
   --invalid-signature type=bool default="false" usage="Also send a new message with a tampered signature; the receiver must reject it with 4xx"
   --secret-stdin type=bool default="false" usage="Read the whsec_ signing secret from stdin instead of STRADDLE_WEBHOOK_SECRET"
   --write-env type=string default="" usage="Save STRADDLE_WEBHOOK_SECRET to this env file (generate a secret if none is configured)"
+command straddle webhook listen
+  --force type=bool default="false" usage="Replace an existing signing secret in --write-env"
+  --help type=bool default="false" usage="help for listen"
+  --secret-stdin type=bool default="false" usage="Read the whsec_ signing secret from stdin instead of STRADDLE_WEBHOOK_SECRET"
+  --write-env type=string default="" usage="Save STRADDLE_WEBHOOK_SECRET to this env file (generate a secret if none is configured)"
 command straddle which
   --help type=bool default="false" usage="help for which"
   --limit type=int default="3" usage="Maximum number of matches to return"
